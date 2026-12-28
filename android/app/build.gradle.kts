@@ -55,12 +55,7 @@ android {
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword
             } else {
-                logger.warn("DexoLink: no release signing configured (keystore.properties or DEXOLINK_KEYSTORE_* env). Release APK will be signed with the debug key and Play Protect will flag it.")
-                val debugKeystore = getByName("debug")
-                storeFile = debugKeystore.storeFile
-                storePassword = debugKeystore.storePassword
-                keyAlias = debugKeystore.keyAlias
-                keyPassword = debugKeystore.keyPassword
+                logger.warn("DexoLink: no release signing configured (keystore.properties or DEXOLINK_KEYSTORE_* env). Release APK will be unsigned unless signing secrets are provided.")
             }
             enableV1Signing = false
             enableV2Signing = true
@@ -85,7 +80,9 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("release")
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }

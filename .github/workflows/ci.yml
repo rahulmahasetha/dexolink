@@ -86,16 +86,28 @@ jobs:
           ./gradlew test
 
       - name: Build Android APK
+        env:
+          DEXOLINK_KEYSTORE_PASSWORD: ${{ secrets.DEXOLINK_KEYSTORE_PASSWORD }}
+          DEXOLINK_KEY_ALIAS: ${{ secrets.DEXOLINK_KEY_ALIAS }}
+          DEXOLINK_KEY_PASSWORD: ${{ secrets.DEXOLINK_KEY_PASSWORD }}
         run: |
+          if [ -n "${{ secrets.DEXOLINK_KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.DEXOLINK_KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/dexolink-release.jks"
+            export DEXOLINK_KEYSTORE_PATH="$RUNNER_TEMP/dexolink-release.jks"
+          fi
           cd android
           ./gradlew assembleStandardRelease assembleFullRelease assembleStandardDebug
 
       - name: Stage Android Release Artifacts
         run: |
           mkdir -p android_artifacts
-          cp android/app/build/outputs/apk/standard/release/app-standard-release.apk android_artifacts/DexoLink-v5.1.0.apk
-          cp android/app/build/outputs/apk/standard/release/app-standard-release.apk android_artifacts/DexoLink-Android.apk
-          cp android/app/build/outputs/apk/full/release/app-full-release.apk android_artifacts/DexoLink-v5.1.0-full.apk
+          if [ -n "${{ secrets.DEXOLINK_KEYSTORE_BASE64 }}" ]; then
+            cp android/app/build/outputs/apk/standard/release/app-standard-release.apk android_artifacts/DexoLink-v5.1.0.apk
+            cp android/app/build/outputs/apk/standard/release/app-standard-release.apk android_artifacts/DexoLink-Android.apk
+            cp android/app/build/outputs/apk/full/release/app-full-release.apk android_artifacts/DexoLink-v5.1.0-full.apk
+          else
+            echo "No DEXOLINK_KEYSTORE_BASE64 secret configured; skipping unsigned CI APK upload so publish-release uses the verified signed release APKs."
+          fi
           ls -lh android_artifacts/
 
       - name: Upload Android APK Artifact
@@ -103,7 +115,7 @@ jobs:
         with:
           name: DexoLink-Android-APK
           path: android_artifacts/*
-          if-no-files-found: error
+          if-no-files-found: ignore
           retention-days: 30
 
   publish-release:
