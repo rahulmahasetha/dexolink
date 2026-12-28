@@ -1,4 +1,4 @@
 <resources>
     <string name="app_name">DexoLink</string>
-    <string name="accessibility_service_description">Enables automatic background clipboard synchronization between your Android device and Mac.</string>
+    <string name="accessibility_service_description">DexoLink uses this service only to notice when you copy text or images in other apps so the clipboard can sync to your paired Mac while DexoLink is in the background. It never reads passwords, stores screen content, or sends anything except the clipboard you copied.</string>
 </resources>

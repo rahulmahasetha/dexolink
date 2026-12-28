@@ -4,6 +4,10 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 
+/** Links come from another device, so only ordinary web addresses may be opened. */
+internal fun isWebUrl(url: String): Boolean =
+    url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
+
 interface ContinuityAdapter {
     val activityType: String
     fun canHandle(activity: ContinuityActivity): Boolean
@@ -23,7 +27,7 @@ class WebContinuityAdapter : ContinuityAdapter {
     }
 
     override fun continueActivity(context: Context, activity: ContinuityActivity): Boolean {
-        val urlStr = activity.url ?: return false
+        val urlStr = activity.url?.takeIf { isWebUrl(it) } ?: return false
         return try {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(urlStr)).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -91,7 +95,7 @@ class PresentationContinuityAdapter : ContinuityAdapter {
     }
 
     override fun continueActivity(context: Context, activity: ContinuityActivity): Boolean {
-        val urlStr = activity.url ?: return false
+        val urlStr = activity.url?.takeIf { isWebUrl(it) } ?: return false
         return try {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(urlStr)).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -116,7 +120,7 @@ class DocumentContinuityAdapter : ContinuityAdapter {
     }
 
     override fun continueActivity(context: Context, activity: ContinuityActivity): Boolean {
-        val urlStr = activity.url ?: return false
+        val urlStr = activity.url?.takeIf { isWebUrl(it) } ?: return false
         return try {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(urlStr)).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

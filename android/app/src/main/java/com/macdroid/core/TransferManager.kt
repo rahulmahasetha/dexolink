@@ -8,7 +8,6 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
-import android.util.Base64
 import android.util.Log
 import com.macdroid.networking.*
 import com.macdroid.storage.DexoLinkSettings
@@ -16,7 +15,6 @@ import com.macdroid.storage.TrustStore
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
-import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.*
 import java.util.concurrent.ConcurrentHashMap
@@ -25,6 +23,7 @@ data class PendingIncomingTransfer(
     val transferId: String,
     val totalSize: Long,
     val peerName: String = "MacBook",
+    val peerId: String? = null,
     val timestamp: Long = System.currentTimeMillis()
 )
 
@@ -51,7 +50,8 @@ data class TransferItem(
     var localFile: File? = null,
     val startTime: Long = System.currentTimeMillis(),
     var speedBytesPerSec: Double = 0.0,
-    var errorMessage: String? = null
+    var errorMessage: String? = null,
+    val peerId: String? = null
 ) {
     val etaSeconds: Long
         get() = if (speedBytesPerSec > 1024 && size > bytesTransferred) {
@@ -69,158 +69,122 @@ interface TransferEventListener {
 class TransferManager(
     private val context: Context,
     private val trustStore: TrustStore,
-    private val isConnectionActive: () -> Boolean = { true },
-    private val sendCallback: (ProtocolMessage) -> Unit
+    private val isConnectionActive: (String?) -> Boolean = { true },
+    private val sendCallback: (ProtocolMessage, String?) -> Unit
 ) {
     companion object {
         private const val TAG = "TransferManager"
-        const val MAX_FILE_SIZE = 10L * 1024 * 1024 * 1024 // 10 GB limit
+        const val MAX_FILE_SIZE = 10L * 1024 * 1024 * 1024
+        /** Largest file allowed while "Large files" is off in Settings. */
+        const val NORMAL_FILE_LIMIT = 1L * 1024 * 1024 * 1024
+        private const val PROGRESS_REPORT_BYTES = 4L * 1024 * 1024
+        private const val ANSWER_TIMEOUT_MS = 120_000L
+        private const val MAX_FINISHED_ITEMS = 200
+        private const val MAX_WAITING_REQUESTS = 20
     }
 
     private val fileStreamer = FileStreamer(context)
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private val transferExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
-        Thread(r, "DexoLink-TransferWorker").apply { isDaemon = true }
-    }
-    private val transferScope = CoroutineScope(transferExecutor.asCoroutineDispatcher() + SupervisorJob())
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val listeners = mutableListOf<TransferEventListener>()
+    private val listeners = java.util.concurrent.CopyOnWriteArrayList<TransferEventListener>()
 
     val activeTransfers = ConcurrentHashMap<String, TransferItem>()
     val completedTransfers = Collections.synchronizedList(mutableListOf<TransferItem>())
     val pendingIncomingTransfer = MutableStateFlow<PendingIncomingTransfer?>(null)
+    /** Requests that arrived while another one was still waiting for an answer. */
+    private val waitingRequests = kotlin.collections.ArrayDeque<PendingIncomingTransfer>()
+    val pausedTransferIds = Collections.synchronizedSet(mutableSetOf<String>())
 
-    fun acceptPendingTransfer(transferId: String) {
-        val pending = pendingIncomingTransfer.value
-        if (pending != null && pending.transferId == transferId) {
-            pendingIncomingTransfer.value = null
-            val item = TransferItem(
-                id = transferId,
-                fileId = "",
-                name = "Incoming file...",
-                size = pending.totalSize,
-                isOutgoing = false,
-                state = TransferStatus.TRANSFERRING
-            )
-            activeTransfers[transferId] = item
-            acquireTransferLocks()
-            notifyUpdate(item)
-            sendCallback(TransferResponseMessage(transferId, accepted = true))
-            Log.d(TAG, "Accepted pending TransferRequest $transferId")
-        }
-    }
-
-    fun declinePendingTransfer(transferId: String) {
-        val pending = pendingIncomingTransfer.value
-        if (pending != null && pending.transferId == transferId) {
-            pendingIncomingTransfer.value = null
-            sendCallback(TransferResponseMessage(transferId, accepted = false))
-            Log.d(TAG, "Declined pending TransferRequest $transferId")
-        }
-    }
-
-    val downloadDirectory: File by lazy {
-        val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        val dexoFolder = File(publicDownloads, "DexoLink")
-        if (!dexoFolder.exists()) {
-            dexoFolder.mkdirs()
-        }
-        if (dexoFolder.canWrite()) {
-            dexoFolder
-        } else {
-            // Fallback to app external files dir
-            val appDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
-            val fallback = File(appDir, "DexoLink")
-            fallback.mkdirs()
-            fallback
-        }
-    }
-
-    // Receiver context for handling chunk writes & progressive SHA-256
-    private data class ReceiverContext(
+    private class Receiver(
         val transferId: String,
-        val destinationFile: File,
+        val peerId: String?,
+        val file: File,
         val raf: java.io.RandomAccessFile,
         val channel: java.nio.channels.FileChannel,
         val digest: MessageDigest,
         val expectedSize: Long,
-        var receivedBytes: Long = 0L,
-        var lastProgressReportBytes: Long = 0L,
-        var lastNotifyTimeMs: Long = 0L
+        var received: Long = 0L,
+        var lastReported: Long = 0L,
+        var lastNotify: Long = 0L,
+        var windowStart: Long = System.currentTimeMillis(),
+        var windowBytes: Long = 0L,
+        @Volatile var writeError: String? = null
     )
 
-    private val activeReceivers = ConcurrentHashMap<String, ReceiverContext>()
-    private val senderCancelTokens = Collections.synchronizedSet(mutableSetOf<String>())
+    /** Ordered background writer so the socket keeps reading while flash catches up. */
+    private class DiskWriter {
+        private val queue = java.util.concurrent.ArrayBlockingQueue<() -> Unit>(48)
+        private val thread = Thread({
+            while (true) {
+                val task = try { queue.take() } catch (e: InterruptedException) { return@Thread }
+                try { task() } catch (e: Exception) { Log.e(TAG, "Disk task failed: ${e.message}") }
+            }
+        }, "DexoLink-DiskWriter").apply { isDaemon = true; start() }
 
-    // Transient power and network locks: held ONLY during active chunk transmission/reception.
-    // 30-minute safety timeout prevents indefinite battery drain.
-    private var transferWakeLock: PowerManager.WakeLock? = null
-    private var transferWifiLock: WifiManager.WifiLock? = null
+        fun submit(task: () -> Unit) = queue.put(task)
+    }
+
+    private val diskWriter = DiskWriter()
+
+    private val receivers = ConcurrentHashMap<String, Receiver>()
+
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var lowLatencyLock: WifiManager.WifiLock? = null
+
+    val downloadDirectory: File by lazy {
+        val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val dexoFolder = File(publicDownloads, "DexoLink")
+        if (!dexoFolder.exists()) dexoFolder.mkdirs()
+        if (dexoFolder.canWrite()) {
+            dexoFolder
+        } else {
+            val appDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+            File(appDir, "DexoLink").apply { mkdirs() }
+        }
+    }
 
     @Synchronized
-    private fun acquireTransferLocks() {
+    private fun acquireLocks() {
         try {
-            if (transferWakeLock == null) {
-                val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
-                transferWakeLock = powerManager?.newWakeLock(
-                    PowerManager.PARTIAL_WAKE_LOCK,
-                    "DexoLink:ActiveFileTransfer"
-                )?.apply {
-                    setReferenceCounted(false)
+            if (wakeLock == null) {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DexoLink:ActiveFileTransfer")?.apply { setReferenceCounted(false) }
+            }
+            if (wakeLock?.isHeld != true) wakeLock?.acquire(60 * 60 * 1000L)
+            if (wifiLock == null) {
+                val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                @Suppress("DEPRECATION")
+                wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "DexoLink:TransferWifiLock")?.apply { setReferenceCounted(false) }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    lowLatencyLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "DexoLink:TransferLowLatency")?.apply { setReferenceCounted(false) }
                 }
             }
-            if (transferWakeLock?.isHeld != true) {
-                // Safety cap of 30 minutes prevents indefinite battery drain if peer crashes
-                transferWakeLock?.acquire(30 * 60 * 1000L)
-                Log.d(TAG, "Acquired transfer WakeLock (30-min safety cap)")
-            }
-
-            if (transferWifiLock == null) {
-                val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-                transferWifiLock = wifiManager?.createWifiLock(
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                    } else {
-                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
-                    },
-                    "DexoLink:TransferWifiLock"
-                )?.apply {
-                    setReferenceCounted(false)
-                }
-            }
-            if (transferWifiLock?.isHeld != true) {
-                transferWifiLock?.acquire()
-                Log.d(TAG, "Acquired transfer WifiLock")
-            }
+            if (wifiLock?.isHeld != true) wifiLock?.acquire()
+            if (lowLatencyLock?.isHeld != true) lowLatencyLock?.acquire()
         } catch (e: Exception) {
             Log.w(TAG, "Could not acquire transfer locks: ${e.message}")
         }
     }
 
     @Synchronized
-    private fun releaseTransferLocksIfNeeded() {
-        if (activeTransfers.isEmpty() && activeReceivers.isEmpty()) {
+    private fun releaseLocksIfIdle() {
+        if (activeTransfers.isEmpty() && receivers.isEmpty()) {
             try {
-                if (transferWakeLock?.isHeld == true) {
-                    transferWakeLock?.release()
-                    Log.d(TAG, "Released transfer WakeLock (all transfers finished)")
-                }
-                if (transferWifiLock?.isHeld == true) {
-                    transferWifiLock?.release()
-                    Log.d(TAG, "Released transfer WifiLock (all transfers finished)")
-                }
+                if (wakeLock?.isHeld == true) wakeLock?.release()
+                if (wifiLock?.isHeld == true) wifiLock?.release()
+                if (lowLatencyLock?.isHeld == true) lowLatencyLock?.release()
             } catch (e: Exception) {
-                Log.w(TAG, "Could not release transfer locks: ${e.message}")
             }
         }
     }
 
     fun cleanup() {
         try {
-            if (transferWakeLock?.isHeld == true) transferWakeLock?.release()
-            if (transferWifiLock?.isHeld == true) transferWifiLock?.release()
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+            if (lowLatencyLock?.isHeld == true) lowLatencyLock?.release()
         } catch (e: Exception) {
-            // Ignore
         }
     }
 
@@ -232,646 +196,584 @@ class TransferManager(
         listeners.remove(listener)
     }
 
-    // MARK: - Sender API
+    fun acceptPendingTransfer(transferId: String) {
+        val pending = takePending(transferId) ?: return
+        val item = TransferItem(transferId, "", "Incoming file...", pending.totalSize, isOutgoing = false, state = TransferStatus.TRANSFERRING, peerId = pending.peerId)
+        activeTransfers[transferId] = item
+        acquireLocks()
+        notifyUpdate(item)
+        sendCallback(TransferResponseMessage(transferId, accepted = true), pending.peerId)
+    }
 
-    fun sendFile(uri: Uri) {
+    fun declinePendingTransfer(transferId: String) {
+        val pending = takePending(transferId) ?: return
+        sendCallback(TransferResponseMessage(transferId, accepted = false), pending.peerId)
+    }
+
+    private fun addPending(request: PendingIncomingTransfer) {
+        if (synchronized(waitingRequests) { waitingRequests.size } >= MAX_WAITING_REQUESTS) {
+            sendCallback(TransferResponseMessage(request.transferId, false), request.peerId)
+            return
+        }
+        synchronized(waitingRequests) {
+            if (pendingIncomingTransfer.value == null) pendingIncomingTransfer.value = request else waitingRequests.addLast(request)
+        }
+        com.macdroid.service.NotificationHelper.showIncomingRequestNotification(context, request)
         scope.launch {
-            if (!isConnectionActive()) {
-                Log.w(TAG, "Cannot send file: Device is not connected")
-                return@launch
+            delay(ANSWER_TIMEOUT_MS)
+            declinePendingTransfer(request.transferId)
+        }
+    }
+
+    /** Removes a request that is waiting for an answer and shows the next one, if any. */
+    private fun takePending(transferId: String): PendingIncomingTransfer? = synchronized(waitingRequests) {
+        val current = pendingIncomingTransfer.value
+        val taken = if (current?.transferId == transferId) {
+            pendingIncomingTransfer.value = waitingRequests.removeFirstOrNull()
+            current
+        } else {
+            waitingRequests.firstOrNull { it.transferId == transferId }?.also { waitingRequests.remove(it) }
+        }
+        if (taken != null) com.macdroid.service.NotificationHelper.cancelIncomingRequestNotification(context)
+        taken
+    }
+
+    private fun dropPendingFrom(peerId: String) {
+        val ids = synchronized(waitingRequests) {
+            (listOfNotNull(pendingIncomingTransfer.value) + waitingRequests).filter { it.peerId == peerId }.map { it.transferId }
+        }
+        ids.forEach { takePending(it) }
+    }
+
+    private fun addFinished(item: TransferItem) {
+        synchronized(completedTransfers) {
+            completedTransfers.add(0, item)
+            while (completedTransfers.size > MAX_FINISHED_ITEMS) completedTransfers.removeAt(completedTransfers.lastIndex)
+        }
+    }
+
+    /** Ends a transfer as failed, frees its resources and shows why. */
+    private fun fail(transferId: String, reason: String) {
+        val item = activeTransfers.remove(transferId) ?: return
+        pausedTransferIds.remove(transferId)
+        item.state = TransferStatus.FAILED
+        item.errorMessage = reason
+        addFinished(item)
+        dropReceivers(transferId)
+        releaseLocksIfIdle()
+        notifyUpdate(item)
+        notifyFailed(item, reason)
+    }
+
+    /** The transfer, but only for the device it belongs to. */
+    private fun activeItem(transferId: String, fromPeerId: String?): TransferItem? =
+        activeTransfers[transferId]?.takeIf { it.peerId == null || fromPeerId == null || it.peerId == fromPeerId }
+
+    private fun sizeLimit(): Long =
+        if (DexoLinkSettings.getInstance(context).largeFilesSync.value) MAX_FILE_SIZE else NORMAL_FILE_LIMIT
+
+    // Sender
+
+    fun sendFile(uri: Uri, targetDeviceId: String? = null) {
+        scope.launch {
+            val transferId = UUID.randomUUID().toString()
+            val filename = try { fileStreamer.getFileName(uri) } catch (e: Exception) { "file" }
+            fun refuse(size: Long, reason: String) {
+                Log.w(TAG, "Not sending: $reason")
+                activeTransfers[transferId] = TransferItem(transferId, "", filename, maxOf(size, 0L), isOutgoing = true, uri = uri, peerId = targetDeviceId)
+                fail(transferId, reason)
             }
             try {
-                val (size, mimeType) = fileStreamer.getFileMetadata(uri)
-                val filename = fileStreamer.getFileName(uri)
-
+                if (!isConnectionActive(targetDeviceId)) {
+                    refuse(0L, "Not connected")
+                    return@launch
+                }
+                val (reportedSize, _) = fileStreamer.getFileMetadata(uri)
+                // Some apps don't say how big a shared file is; count it instead of dropping it.
+                val size = if (reportedSize > 0) reportedSize else fileStreamer.countBytes(uri, sizeLimit() + 1)
                 if (size <= 0) {
-                    Log.w(TAG, "Cannot send empty file: $filename")
+                    refuse(size, "The file is empty or can't be read")
                     return@launch
                 }
-                if (size > MAX_FILE_SIZE) {
-                    Log.w(TAG, "File exceeds 10 GB limit: $filename ($size bytes)")
+                if (size > sizeLimit()) {
+                    refuse(size, if (size > MAX_FILE_SIZE) "File is over the 10 GB limit" else "Files over 1 GB are turned off in Settings")
                     return@launch
                 }
-
-                val transferId = UUID.randomUUID().toString()
                 val fileId = UUID.randomUUID().toString()
-
-                val item = TransferItem(
-                    id = transferId,
-                    fileId = fileId,
-                    name = filename,
-                    size = size,
-                    isOutgoing = true,
-                    state = TransferStatus.PENDING,
-                    uri = uri
-                )
-
+                val item = TransferItem(transferId, fileId, filename, size, isOutgoing = true, state = TransferStatus.PENDING, uri = uri, peerId = targetDeviceId)
                 activeTransfers[transferId] = item
-                acquireTransferLocks()
+                acquireLocks()
                 notifyUpdate(item)
-
-                val request = TransferRequestMessage(
-                    transferId = transferId,
-                    totalFiles = 1,
-                    totalSize = size
-                )
-                sendCallback(request)
-                Log.d(TAG, "Sent TransferRequest for $filename ($size bytes, id: $transferId)")
+                sendCallback(TransferRequestMessage(transferId, 1, size), targetDeviceId)
+                delay(ANSWER_TIMEOUT_MS)
+                if (activeTransfers[transferId]?.state == TransferStatus.PENDING) {
+                    sendCallback(CancelMessage(transferId), targetDeviceId)
+                    fail(transferId, "No answer from the other device")
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Failed initiating file transfer: ${e.message}", e)
+                Log.e(TAG, "Failed to start transfer: ${e.message}", e)
+                refuse(0L, "Can't read this file")
             }
         }
     }
 
-    val pausedTransferIds = Collections.synchronizedSet(mutableSetOf<String>())
-
     fun pauseTransfer(id: String) {
-        pausedTransferIds.add(id)
-        val item = activeTransfers[id]
-        if (item != null) {
-            item.state = TransferStatus.PAUSED
-            notifyUpdate(item)
+        activeTransfers[id]?.takeIf { it.state == TransferStatus.TRANSFERRING }?.let {
+            pausedTransferIds.add(id)
+            it.state = TransferStatus.PAUSED
+            it.speedBytesPerSec = 0.0
+            notifyUpdate(it)
+            sendCallback(PauseMessage(id), it.peerId)
         }
-        sendCallback(PauseMessage(transferId = id))
-        Log.d(TAG, "Paused transfer: $id")
     }
 
     fun unpauseTransfer(id: String) {
         pausedTransferIds.remove(id)
-        val item = activeTransfers[id]
-        if (item != null) {
-            item.state = TransferStatus.TRANSFERRING
-            notifyUpdate(item)
+        activeTransfers[id]?.takeIf { it.state == TransferStatus.PAUSED }?.let {
+            it.state = TransferStatus.TRANSFERRING
+            notifyUpdate(it)
+            sendCallback(ResumeMessage(id), it.peerId)
         }
-        sendCallback(ResumeMessage(transferId = id))
-        Log.d(TAG, "Resumed transfer: $id")
     }
 
     fun deleteCompletedTransfer(id: String) {
-        synchronized(completedTransfers) {
-            completedTransfers.removeAll { it.id == id }
-        }
+        synchronized(completedTransfers) { completedTransfers.removeAll { it.id == id } }
         notifyListChanged()
-        Log.d(TAG, "Deleted transfer history item: $id")
     }
 
     fun deleteCompletedTransfers(ids: Set<String>) {
-        synchronized(completedTransfers) {
-            completedTransfers.removeAll { ids.contains(it.id) }
-        }
+        synchronized(completedTransfers) { completedTransfers.removeAll { ids.contains(it.id) } }
         notifyListChanged()
-        Log.d(TAG, "Deleted ${ids.size} transfer history items")
     }
 
     fun clearCompletedTransfers() {
-        synchronized(completedTransfers) {
-            completedTransfers.clear()
-        }
+        synchronized(completedTransfers) { completedTransfers.clear() }
         notifyListChanged()
-        Log.d(TAG, "Cleared all transfer history items")
     }
 
     fun cancelTransfer(id: String) {
-        scope.launch {
-            pausedTransferIds.remove(id)
-            senderCancelTokens.add(id)
-            sendCallback(CancelMessage(transferId = id))
-
-            val item = activeTransfers.remove(id)
-            if (item != null) {
-                item.state = TransferStatus.CANCELLED
-                completedTransfers.add(0, item)
-                notifyUpdate(item)
-                notifyListChanged()
-            }
-
-            // Cleanup any receiver context matching transferId
-            for ((fId, ctx) in activeReceivers) {
-                if (ctx.transferId == id) {
-                    try {
-                        ctx.raf.close()
-                        ctx.destinationFile.delete()
-                    } catch (e: Exception) {
-                        // Ignore
-                    }
-                    activeReceivers.remove(fId)
-                }
-            }
-            Log.d(TAG, "Cancelled transfer: $id")
-            releaseTransferLocksIfNeeded()
+        pausedTransferIds.remove(id)
+        val item = activeTransfers.remove(id)
+        sendCallback(CancelMessage(id), item?.peerId)
+        if (item != null) {
+            item.state = TransferStatus.CANCELLED
+            addFinished(item)
+            notifyUpdate(item)
+            notifyListChanged()
         }
+        dropReceivers(id)
+        releaseLocksIfIdle()
     }
 
     fun cancelAll() {
-        val ids = activeTransfers.keys().toList()
-        for (id in ids) {
-            cancelTransfer(id)
-        }
+        activeTransfers.keys().toList().forEach { cancelTransfer(it) }
     }
 
     fun resumeTransfer(id: String) {
-        scope.launch {
-            val item = completedTransfers.firstOrNull { it.id == id }
-            if (item != null && item.isOutgoing && item.uri != null) {
-                completedTransfers.remove(item)
-                notifyListChanged()
-                Log.d(TAG, "Resuming transfer for ${item.name} ($id)")
-                sendFile(item.uri)
+        val item = synchronized(completedTransfers) { completedTransfers.firstOrNull { it.id == id } } ?: return
+        if (item.isOutgoing && item.uri != null) {
+            completedTransfers.remove(item)
+            notifyListChanged()
+            sendFile(item.uri, item.peerId)
+        }
+    }
+
+    fun handlePeerDisconnected(peerId: String?) {
+        if (peerId.isNullOrEmpty()) return
+        dropPendingFrom(peerId)
+        // A file whose last byte is here only needs checking, so let that finish.
+        val ids = activeTransfers.values
+            .filter { it.peerId == peerId && (it.isOutgoing || it.state != TransferStatus.VERIFYING) }
+            .map { it.id }
+        ids.forEach { fail(it, "Device disconnected") }
+        if (ids.isNotEmpty()) notifyListChanged()
+        releaseLocksIfIdle()
+    }
+
+    private fun dropReceivers(transferId: String) {
+        for ((fileId, r) in receivers) {
+            if (r.transferId == transferId) {
+                receivers.remove(fileId)
+                diskWriter.submit { try { r.channel.close(); r.raf.close(); r.file.delete() } catch (e: Exception) {} }
             }
         }
     }
 
-    // MARK: - Message Handler
+    // Incoming protocol messages (called on the session's receive thread)
 
-    fun handleIncomingMessage(message: ProtocolMessage) {
-        transferScope.launch {
-            when (message) {
-                is TransferRequestMessage -> {
-                    // Security 1: Enforce connection or pairing authorization
-                    if (!trustStore.hasPairedDevice() && !isConnectionActive()) {
-                        Log.w(TAG, "Rejecting TransferRequest: Device not paired or connected")
-                        sendCallback(TransferResponseMessage(message.transferId, accepted = false))
-                        return@launch
-                    }
-
-                    // Security 2: Size limits
-                    if (message.totalSize <= 0 || message.totalSize > MAX_FILE_SIZE) {
-                        Log.w(TAG, "Rejecting TransferRequest: Invalid size ${message.totalSize}")
-                        sendCallback(TransferResponseMessage(message.transferId, accepted = false))
-                        return@launch
-                    }
-
-                    // Security 3: Available storage check
-                    try {
-                        val stat = android.os.StatFs(downloadDirectory.absolutePath)
-                        val freeBytes = stat.availableBytes
-                        if (freeBytes < message.totalSize + (100L * 1024 * 1024)) {
-                            Log.w(TAG, "Rejecting TransferRequest: Insufficient device storage (needs ${message.totalSize}, available $freeBytes)")
-                            sendCallback(TransferResponseMessage(message.transferId, accepted = false))
-                            return@launch
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Could not check StatFs: ${e.message}")
-                    }
-
-                    // Check 1: Is Quick File Sharing enabled in Settings?
-                    val settings = DexoLinkSettings.getInstance(context)
-                    if (!settings.quickFileSharing.value) {
-                        Log.w(TAG, "Rejecting TransferRequest: Quick File Sharing is disabled in Settings")
-                        sendCallback(TransferResponseMessage(message.transferId, accepted = false))
-                        return@launch
-                    }
-
-                    // Check 2: Auto-Accept from Paired Devices
-                    val isAutoAccept = settings.autoAcceptPaired.value
-                    if (isAutoAccept) {
-                        val item = TransferItem(
-                            id = message.transferId,
-                            fileId = "",
-                            name = "Incoming file...",
-                            size = message.totalSize,
-                            isOutgoing = false,
-                            state = TransferStatus.TRANSFERRING
-                        )
-                        activeTransfers[message.transferId] = item
-                        acquireTransferLocks()
-                        notifyUpdate(item)
-
-                        sendCallback(TransferResponseMessage(message.transferId, accepted = true))
-                        Log.d(TAG, "Auto-accepted TransferRequest ${message.transferId} (${message.totalSize} bytes)")
-                    } else {
-                        val peerName = trustStore.getPairedDevice()?.deviceName ?: "Paired Mac"
-                        val pending = PendingIncomingTransfer(
-                            transferId = message.transferId,
-                            totalSize = message.totalSize,
-                            peerName = peerName
-                        )
-                        pendingIncomingTransfer.value = pending
-                        Log.d(TAG, "Auto-accept is OFF: Held pending TransferRequest ${message.transferId} for user approval")
-                    }
-                }
-
-                is TransferResponseMessage -> {
-                    val item = activeTransfers[message.transferId] ?: return@launch
-                    if (message.accepted) {
-                        item.state = TransferStatus.TRANSFERRING
-                        acquireTransferLocks()
-                        notifyUpdate(item)
-
-                        // Start sending file chunks
-                        val fileUri = item.uri ?: return@launch
-                        startStreamingFile(item.id, item.fileId, fileUri, item.size)
-                    } else {
-                        item.state = TransferStatus.FAILED
-                        item.errorMessage = "Transfer declined by peer"
-                        activeTransfers.remove(message.transferId)
-                        completedTransfers.add(0, item)
-                        releaseTransferLocksIfNeeded()
-                        notifyUpdate(item)
-                        notifyFailed(item, "Declined by peer")
-                    }
-                }
-
-                is FileMetaMessage -> {
-                    // Security: Sanitize filename to prevent directory traversal
-                    val cleanName = FileStreamer.sanitizeFilename(message.name)
-
-                    try {
-                        val destination = FileStreamer.getSafeDestinationFile(downloadDirectory, cleanName)
-
-                        // Restrict executable permissions
-                        destination.createNewFile()
-                        destination.setReadable(true, false)
-                        destination.setWritable(true, false)
-                        destination.setExecutable(false, false)
-
-                        val raf = java.io.RandomAccessFile(destination, "rw")
-                        raf.setLength(0) // Start fresh
-                        val channel = raf.channel
-                        val digest = MessageDigest.getInstance("SHA-256")
-
-                        val ctx = ReceiverContext(
-                            transferId = message.transferId,
-                            destinationFile = destination,
-                            raf = raf,
-                            channel = channel,
-                            digest = digest,
-                            expectedSize = message.size,
-                            receivedBytes = 0L,
-                            lastProgressReportBytes = 0L,
-                            lastNotifyTimeMs = System.currentTimeMillis()
-                        )
-                        activeReceivers[message.fileId] = ctx
-                        acquireTransferLocks()
-
-                        val item = TransferItem(
-                            id = message.transferId,
-                            fileId = message.fileId,
-                            name = destination.name,
-                            size = message.size,
-                            bytesTransferred = 0L,
-                            progress = 0f,
-                            isOutgoing = false,
-                            state = TransferStatus.TRANSFERRING,
-                            localFile = destination,
-                            startTime = System.currentTimeMillis()
-                        )
-                        activeTransfers[message.transferId] = item
-                        notifyUpdate(item)
-                        Log.d(TAG, "Receiving file ${message.name} -> ${destination.absolutePath}")
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Failed creating destination file: ${e.message}", e)
-                        sendCallback(CancelMessage(message.transferId))
-                        releaseTransferLocksIfNeeded()
-                    }
-                }
-
-                is FileChunkMessage -> {
-                    val ctx = activeReceivers[message.fileId] ?: return@launch
-                    val chunkData = Base64.decode(message.data, Base64.NO_WRAP)
-
-                    // Security: Prevent buffer overflow attacks exceeding declared size
-                    if (ctx.receivedBytes + chunkData.size > ctx.expectedSize) {
-                        Log.w(TAG, "Security alert: Received bytes exceed expected size! Aborting.")
-                        try {
-                            ctx.channel.close()
-                            ctx.raf.close()
-                            ctx.destinationFile.delete()
-                        } catch (e: Exception) {}
-                        activeReceivers.remove(message.fileId)
-                        sendCallback(CancelMessage(ctx.transferId))
-                        return@launch
-                    }
-
-                    try {
-                        val buffer = java.nio.ByteBuffer.wrap(chunkData)
-                        ctx.channel.write(buffer, message.offset)
-                        ctx.digest.update(chunkData)
-                        ctx.receivedBytes += chunkData.size
-
-                        val item = activeTransfers[ctx.transferId]
-                        if (item != null) {
-                            item.bytesTransferred = ctx.receivedBytes
-                            item.progress = if (ctx.expectedSize > 0) ctx.receivedBytes.toFloat() / ctx.expectedSize else 0f
-
-                            val elapsedSec = (System.currentTimeMillis() - item.startTime) / 1000.0
-                            if (elapsedSec > 0.1) {
-                                item.speedBytesPerSec = ctx.receivedBytes / elapsedSec
-                            }
-
-                            // Throttle UI updates to at most once per 100ms or on completion
-                            val now = System.currentTimeMillis()
-                            if (now - ctx.lastNotifyTimeMs >= 100L || ctx.receivedBytes >= ctx.expectedSize) {
-                                ctx.lastNotifyTimeMs = now
-                                notifyUpdate(item)
-                            }
-                        }
-
-                        // Send progress feedback to macOS every 2 MB or upon completion
-                        if (ctx.receivedBytes - ctx.lastProgressReportBytes >= 2 * 1024 * 1024 || ctx.receivedBytes >= ctx.expectedSize) {
-                            ctx.lastProgressReportBytes = ctx.receivedBytes
-                            sendCallback(ProgressMessage(ctx.transferId, message.fileId, ctx.receivedBytes))
-                        }
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Failed writing chunk: ${e.message}", e)
-                    }
-                }
-
-                is FileCompleteMessage -> {
-                    val ctx = activeReceivers.remove(message.fileId) ?: return@launch
-                    try {
-                        ctx.channel.force(true)
-                        ctx.channel.close()
-                        ctx.raf.close()
-                    } catch (e: Exception) {}
-
-                    var computedHash = ctx.digest.digest().joinToString("") { "%02x".format(it) }
-                    var verified = computedHash.equals(message.sha256, ignoreCase = true)
-
-                    // If stream digest didn't match, double check directly from written disk file
-                    if (!verified && ctx.destinationFile.exists() && ctx.destinationFile.length() == ctx.expectedSize) {
-                        try {
-                            val md = MessageDigest.getInstance("SHA-256")
-                            ctx.destinationFile.inputStream().use { fis ->
-                                val buf = ByteArray(65536)
-                                var r: Int
-                                while (fis.read(buf).also { r = it } != -1) {
-                                    md.update(buf, 0, r)
-                                }
-                            }
-                            val diskHash = md.digest().joinToString("") { "%02x".format(it) }
-                            if (diskHash.equals(message.sha256, ignoreCase = true)) {
-                                Log.d(TAG, "SHA-256 verified via disk file stream ($diskHash)")
-                                verified = true
-                            } else {
-                                Log.e(TAG, "SHA-256 mismatch! Expected: ${message.sha256}, Stream: $computedHash, Disk: $diskHash")
-                            }
-                        } catch (e: Exception) {
-                            Log.e(TAG, "Disk verification error: ${e.message}")
-                        }
-                    }
-
-                    sendCallback(FileAckMessage(message.fileId, verified = verified))
-
-                    val item = activeTransfers.remove(ctx.transferId)
-                    releaseTransferLocksIfNeeded()
-                    if (item != null) {
-                        if (verified) {
-                            item.state = TransferStatus.COMPLETED
-                            item.progress = 1.0f
-                            item.bytesTransferred = item.size
-                            item.localFile = ctx.destinationFile
-                            completedTransfers.add(0, item)
-                            notifyUpdate(item)
-                            notifyCompleted(item)
-                            try {
-                                android.media.MediaScannerConnection.scanFile(
-                                    context,
-                                    arrayOf(ctx.destinationFile.absolutePath),
-                                    null
-                                ) { path, uri ->
-                                    Log.d(TAG, "Indexed to Android Downloads media store: $path -> $uri")
-                                }
-                            } catch (e: Exception) {
-                                Log.w(TAG, "Media scanner indexing error: ${e.message}")
-                            }
-                            Log.d(TAG, "File verified & completed: ${item.name} (${item.size} bytes)")
-                        } else {
-                            // Discard corrupt file
-                            ctx.destinationFile.delete()
-                            item.state = TransferStatus.FAILED
-                            item.errorMessage = "SHA-256 verification mismatch"
-                            completedTransfers.add(0, item)
-                            notifyUpdate(item)
-                            notifyFailed(item, "SHA-256 checksum mismatch")
-                            Log.e(TAG, "SHA-256 mismatch for ${item.name}. Corrupt file discarded.")
-                        }
-                    }
-                }
-
-                is FileAckMessage -> {
-                    for ((tId, item) in activeTransfers) {
-                        if (item.fileId == message.fileId) {
-                            activeTransfers.remove(tId)
-                            releaseTransferLocksIfNeeded()
-                            if (message.verified) {
-                                item.state = TransferStatus.COMPLETED
-                                item.progress = 1.0f
-                                item.bytesTransferred = item.size
-                                completedTransfers.add(0, item)
-                                notifyUpdate(item)
-                                notifyCompleted(item)
-                                Log.d(TAG, "Peer confirmed receipt of ${item.name}!")
-                            } else {
-                                item.state = TransferStatus.FAILED
-                                item.errorMessage = "Peer verification failed"
-                                completedTransfers.add(0, item)
-                                notifyUpdate(item)
-                                notifyFailed(item, "Peer checksum failure")
-                            }
-                            break
-                        }
-                    }
-                }
-
-                is CancelMessage -> {
-                    val item = activeTransfers.remove(message.transferId)
-                    if (item != null) {
-                        item.state = TransferStatus.CANCELLED
-                        completedTransfers.add(0, item)
-                        notifyUpdate(item)
-                    }
-                    for ((fId, ctx) in activeReceivers) {
-                        if (ctx.transferId == message.transferId) {
-                            try {
-                                ctx.channel.close()
-                                ctx.raf.close()
-                                ctx.destinationFile.delete()
-                            } catch (e: Exception) {}
-                            activeReceivers.remove(fId)
-                        }
-                    }
-                    Log.d(TAG, "Transfer ${message.transferId} cancelled by peer")
-                    releaseTransferLocksIfNeeded()
-                }
-
-                is ProgressMessage -> {
-                    val item = activeTransfers[message.transferId]
-                    if (item != null && item.isOutgoing) {
-                        item.bytesTransferred = message.bytesReceived
-                        item.progress = if (item.size > 0) minOf(0.99f, message.bytesReceived.toFloat() / item.size) else 0f
-                        val elapsedSec = (System.currentTimeMillis() - item.startTime) / 1000.0
-                        if (elapsedSec > 0.1) {
-                            item.speedBytesPerSec = message.bytesReceived / elapsedSec
-                        }
-                        notifyUpdate(item)
-                    }
-                }
-
-                is PauseMessage -> {
-                    Log.d(TAG, "Transfer ${message.transferId} paused by peer")
-                    pausedTransferIds.add(message.transferId)
-                    val item = activeTransfers[message.transferId]
-                    if (item != null) {
-                        item.state = TransferStatus.PAUSED
-                        notifyUpdate(item)
-                    }
-                }
-
-                is ResumeMessage -> {
-                    Log.d(TAG, "Transfer ${message.transferId} resumed by peer")
+    fun handleIncomingMessage(message: ProtocolMessage, fromPeerId: String? = null) {
+        when (message) {
+            is TransferRequestMessage -> onTransferRequest(message, fromPeerId)
+            is TransferResponseMessage -> onTransferResponse(message, fromPeerId)
+            is FileMetaMessage -> onFileMeta(message, fromPeerId)
+            is FileChunkMessage -> onChunk(message, fromPeerId)
+            is FileCompleteMessage -> onFileComplete(message, fromPeerId)
+            is FileAckMessage -> onFileAck(message, fromPeerId)
+            is CancelMessage -> {
+                takePending(message.transferId)
+                val item = activeItem(message.transferId, fromPeerId)
+                if (item != null) {
+                    activeTransfers.remove(message.transferId)
                     pausedTransferIds.remove(message.transferId)
-                    val item = activeTransfers[message.transferId]
-                    if (item != null) {
-                        item.state = TransferStatus.TRANSFERRING
-                        notifyUpdate(item)
-                    }
-                }
-
-                else -> {}
-            }
-        }
-    }
-
-    // MARK: - Streaming Worker
-
-    private fun startStreamingFile(transferId: String, fileId: String, uri: Uri, declaredSize: Long) {
-        scope.launch {
-            try {
-                val filename = fileStreamer.getFileName(uri)
-                val (_, mimeType) = fileStreamer.getFileMetadata(uri)
-
-                // Announce file metadata
-                sendCallback(
-                    FileMetaMessage(
-                        transferId = transferId,
-                        fileId = fileId,
-                        name = filename,
-                        size = declaredSize,
-                        mimeType = mimeType
-                    )
-                )
-
-                val inputStream = context.contentResolver.openInputStream(uri)
-                    ?: throw IllegalStateException("Cannot read file stream: $uri")
-
-                val buffer = ByteArray(FileStreamer.CHUNK_SIZE)
-                var offset = 0L
-                val digest = MessageDigest.getInstance("SHA-256")
-                var lastUiNotifyMs = System.currentTimeMillis()
-
-                inputStream.use { stream ->
-                    var bytesRead: Int
-                    while (stream.read(buffer).also { bytesRead = it } != -1) {
-                        if (senderCancelTokens.contains(transferId)) {
-                            senderCancelTokens.remove(transferId)
-                            Log.d(TAG, "Streaming aborted: transfer $transferId cancelled")
-                            releaseTransferLocksIfNeeded()
-                            return@launch
-                        }
-
-                        while (pausedTransferIds.contains(transferId)) {
-                            delay(100)
-                            if (senderCancelTokens.contains(transferId)) {
-                                senderCancelTokens.remove(transferId)
-                                Log.d(TAG, "Streaming aborted while paused: transfer $transferId cancelled")
-                                releaseTransferLocksIfNeeded()
-                                return@launch
-                            }
-                        }
-
-                        val chunkBytes = if (bytesRead == buffer.size) buffer else buffer.copyOf(bytesRead)
-                        digest.update(chunkBytes)
-                        val base64Data = Base64.encodeToString(chunkBytes, Base64.NO_WRAP)
-
-                        sendCallback(
-                            FileChunkMessage(
-                                fileId = fileId,
-                                offset = offset,
-                                data = base64Data
-                            )
-                        )
-
-                        offset += bytesRead
-
-                        val item = activeTransfers[transferId]
-                        if (item != null) {
-                            item.bytesTransferred = offset
-                            item.progress = if (declaredSize > 0) minOf(0.99f, offset.toFloat() / declaredSize) else 0f
-                            val elapsedSec = (System.currentTimeMillis() - item.startTime) / 1000.0
-                            if (elapsedSec > 0.1) {
-                                item.speedBytesPerSec = offset / elapsedSec
-                            }
-                            val now = System.currentTimeMillis()
-                            if (now - lastUiNotifyMs >= 100L || offset >= declaredSize) {
-                                lastUiNotifyMs = now
-                                notifyUpdate(item)
-                            }
-                        }
-
-                        // Cooperative yield every 4 MB to keep coroutine responsive without artificial sleep
-                        if (offset % (FileStreamer.CHUNK_SIZE * 8L) == 0L) {
-                            yield()
-                        }
-                    }
-                }
-
-                val sha256 = digest.digest().joinToString("") { "%02x".format(it) }
-                pausedTransferIds.remove(transferId)
-                sendCallback(FileCompleteMessage(fileId = fileId, sha256 = sha256))
-
-                val item = activeTransfers[transferId]
-                if (item != null) {
-                    item.state = TransferStatus.VERIFYING
-                    notifyUpdate(item)
-                }
-                Log.d(TAG, "Sent FileComplete for $filename (SHA-256: ${sha256.take(10)}...)")
-            } catch (e: Exception) {
-                Log.e(TAG, "Error streaming file: ${e.message}", e)
-                pausedTransferIds.remove(transferId)
-                val item = activeTransfers.remove(transferId)
-                if (item != null) {
-                    item.state = TransferStatus.FAILED
-                    item.errorMessage = e.localizedMessage
-                    completedTransfers.add(0, item)
-                    releaseTransferLocksIfNeeded()
+                    item.state = TransferStatus.CANCELLED
+                    addFinished(item)
+                    dropReceivers(message.transferId)
                     notifyUpdate(item)
                     notifyListChanged()
-                    notifyFailed(item, e.localizedMessage ?: "Stream error")
+                }
+                releaseLocksIfIdle()
+            }
+            is ProgressMessage -> {
+                val item = activeItem(message.transferId, fromPeerId)
+                if (item != null && item.isOutgoing) {
+                    item.bytesTransferred = message.bytesReceived
+                    item.progress = if (item.size > 0) minOf(0.99f, message.bytesReceived.toFloat() / item.size) else 0f
+                    notifyUpdate(item)
                 }
             }
+            is PauseMessage -> {
+                activeItem(message.transferId, fromPeerId)?.takeIf { it.state == TransferStatus.TRANSFERRING }?.let {
+                    pausedTransferIds.add(message.transferId)
+                    it.state = TransferStatus.PAUSED
+                    it.speedBytesPerSec = 0.0
+                    notifyUpdate(it)
+                }
+            }
+            is ResumeMessage -> {
+                pausedTransferIds.remove(message.transferId)
+                activeItem(message.transferId, fromPeerId)?.takeIf { it.state == TransferStatus.PAUSED }
+                    ?.let { it.state = TransferStatus.TRANSFERRING; notifyUpdate(it) }
+            }
+            else -> {}
+        }
+    }
+
+    private fun onTransferRequest(message: TransferRequestMessage, fromPeerId: String?) {
+        if (!isConnectionActive(fromPeerId) || activeTransfers.containsKey(message.transferId)) {
+            sendCallback(TransferResponseMessage(message.transferId, false), fromPeerId)
+            return
+        }
+        if (message.totalSize <= 0 || message.totalSize > sizeLimit()) {
+            sendCallback(TransferResponseMessage(message.transferId, false), fromPeerId)
+            return
+        }
+        try {
+            val free = android.os.StatFs(downloadDirectory.absolutePath).availableBytes
+            if (free < message.totalSize + 100L * 1024 * 1024) {
+                Log.w(TAG, "Rejecting transfer: not enough storage")
+                sendCallback(TransferResponseMessage(message.transferId, false), fromPeerId)
+                return
+            }
+        } catch (e: Exception) {
+        }
+        val settings = DexoLinkSettings.getInstance(context)
+        if (!settings.quickFileSharing.value) {
+            sendCallback(TransferResponseMessage(message.transferId, false), fromPeerId)
+            return
+        }
+        val peerName = trustStore.getTrustedDevices().firstOrNull { it.deviceId == fromPeerId }?.deviceName
+            ?: trustStore.getPairedDevice()?.deviceName ?: "Paired device"
+        if (settings.autoAcceptPaired.value) {
+            val item = TransferItem(message.transferId, "", "Incoming file...", message.totalSize, isOutgoing = false, state = TransferStatus.TRANSFERRING, peerId = fromPeerId)
+            activeTransfers[message.transferId] = item
+            acquireLocks()
+            notifyUpdate(item)
+            sendCallback(TransferResponseMessage(message.transferId, true), fromPeerId)
+        } else {
+            addPending(PendingIncomingTransfer(message.transferId, message.totalSize, peerName, fromPeerId))
+        }
+    }
+
+    private fun onTransferResponse(message: TransferResponseMessage, fromPeerId: String?) {
+        val item = activeItem(message.transferId, fromPeerId) ?: return
+        // Only the first answer to our own request counts.
+        if (!item.isOutgoing || item.state != TransferStatus.PENDING) return
+        if (message.accepted) {
+            item.state = TransferStatus.TRANSFERRING
+            acquireLocks()
+            notifyUpdate(item)
+            val uri = item.uri ?: return
+            scope.launch { streamFile(item, uri) }
+        } else {
+            item.state = TransferStatus.FAILED
+            item.errorMessage = "Transfer declined by peer"
+            activeTransfers.remove(message.transferId)
+            addFinished(item)
+            releaseLocksIfIdle()
+            notifyUpdate(item)
+            notifyFailed(item, "Declined by peer")
+        }
+    }
+
+    private fun onFileMeta(message: FileMetaMessage, fromPeerId: String?) {
+        // A file may only follow a request that was accepted, and may not be bigger than announced.
+        val accepted = activeItem(message.transferId, fromPeerId)?.takeIf { !it.isOutgoing && it.localFile == null }
+        if (accepted == null || message.size !in 1..accepted.size || receivers.containsKey(message.fileId)) {
+            Log.w(TAG, "Refusing a file that wasn't accepted")
+            sendCallback(CancelMessage(message.transferId), fromPeerId)
+            return
+        }
+        try {
+            val destination = FileStreamer.getSafeDestinationFile(downloadDirectory, FileStreamer.sanitizeFilename(message.name))
+            destination.createNewFile()
+            destination.setExecutable(false, false)
+            val raf = java.io.RandomAccessFile(destination, "rw")
+            raf.setLength(0)
+            val existing = activeTransfers[message.transferId]
+            receivers[message.fileId] = Receiver(message.transferId, fromPeerId ?: existing?.peerId, destination, raf, raf.channel, MessageDigest.getInstance("SHA-256"), message.size)
+            acquireLocks()
+            val item = TransferItem(message.transferId, message.fileId, destination.name, message.size, isOutgoing = false, state = TransferStatus.TRANSFERRING, localFile = destination, peerId = fromPeerId ?: existing?.peerId)
+            activeTransfers[message.transferId] = item
+            notifyUpdate(item)
+        } catch (e: Exception) {
+            Log.e(TAG, "Cannot create destination file: ${e.message}", e)
+            sendCallback(CancelMessage(message.transferId), fromPeerId)
+            fail(message.transferId, "Could not save the file")
+        }
+    }
+
+    private fun receiver(fileId: String, fromPeerId: String?): Receiver? =
+        receivers[fileId]?.takeIf { it.peerId == null || fromPeerId == null || it.peerId == fromPeerId }
+
+    private fun onChunk(message: FileChunkMessage, fromPeerId: String?) {
+        val r = receiver(message.fileId, fromPeerId) ?: return
+        val data = message.payload()
+        if (r.received + data.size > r.expectedSize || message.offset != r.received) {
+            Log.w(TAG, "Chunk out of range for ${r.file.name} (offset ${message.offset}, have ${r.received}); aborting")
+            sendCallback(CancelMessage(r.transferId), r.peerId)
+            fail(r.transferId, "The file arrived damaged")
+            return
+        }
+        try {
+            val offset = message.offset
+            diskWriter.submit {
+                if (r.writeError == null) {
+                    try {
+                        val buffer = java.nio.ByteBuffer.wrap(data)
+                        while (buffer.hasRemaining()) r.channel.write(buffer, offset + buffer.position())
+                        r.digest.update(data)
+                    } catch (e: Exception) {
+                        r.writeError = e.message ?: "write failed"
+                        Log.e(TAG, "Chunk write failed: ${e.message}", e)
+                    }
+                }
+            }
+            r.received += data.size
+            r.windowBytes += data.size
+
+            val now = System.currentTimeMillis()
+            val item = activeTransfers[r.transferId]
+            if (item != null) {
+                item.bytesTransferred = r.received
+                item.progress = if (r.expectedSize > 0) r.received.toFloat() / r.expectedSize else 0f
+                val windowMs = now - r.windowStart
+                if (windowMs >= 1000L) {
+                    item.speedBytesPerSec = r.windowBytes * 1000.0 / windowMs
+                    r.windowStart = now
+                    r.windowBytes = 0
+                }
+                if (now - r.lastNotify >= 150L || r.received >= r.expectedSize) {
+                    r.lastNotify = now
+                    notifyUpdate(item)
+                }
+            }
+            if (r.received - r.lastReported >= PROGRESS_REPORT_BYTES || r.received >= r.expectedSize) {
+                r.lastReported = r.received
+                sendCallback(ProgressMessage(r.transferId, message.fileId, r.received), r.peerId)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Chunk write failed: ${e.message}", e)
+        }
+    }
+
+    private fun onFileComplete(message: FileCompleteMessage, fromPeerId: String?) {
+        val r = receiver(message.fileId, fromPeerId) ?: return
+        receivers.remove(message.fileId)
+        activeTransfers[r.transferId]?.state = TransferStatus.VERIFYING
+        diskWriter.submit { finishFile(r, message) }
+    }
+
+    private fun finishFile(r: Receiver, message: FileCompleteMessage) {
+        try {
+            r.channel.force(true)
+            r.channel.close()
+            r.raf.close()
+        } catch (e: Exception) {
+        }
+        val computed = r.digest.digest().joinToString("") { "%02x".format(it) }
+        val verified = r.writeError == null && computed.equals(message.sha256, ignoreCase = true) && r.received == r.expectedSize
+        sendCallback(FileAckMessage(message.fileId, verified), r.peerId)
+        val item = activeTransfers.remove(r.transferId)
+        releaseLocksIfIdle()
+        if (item == null) {
+            // Cancelled while the last bytes were being written.
+            r.file.delete()
+            return
+        }
+        if (verified) {
+            item.state = TransferStatus.COMPLETED
+            item.progress = 1f
+            item.bytesTransferred = item.size
+            item.localFile = r.file
+            addFinished(item)
+            notifyUpdate(item)
+            notifyCompleted(item)
+            try {
+                android.media.MediaScannerConnection.scanFile(context, arrayOf(r.file.absolutePath), null, null)
+            } catch (e: Exception) {
+            }
+        } else {
+            r.file.delete()
+            item.state = TransferStatus.FAILED
+            item.errorMessage = r.writeError?.let { "Could not save: $it" } ?: "Checksum mismatch"
+            addFinished(item)
+            notifyUpdate(item)
+            notifyFailed(item, item.errorMessage ?: "Checksum mismatch")
+        }
+    }
+
+    private fun onFileAck(message: FileAckMessage, fromPeerId: String?) {
+        val entry = activeTransfers.entries.firstOrNull {
+            it.value.isOutgoing && it.value.fileId == message.fileId && activeItem(it.key, fromPeerId) != null
+        } ?: return
+        activeTransfers.remove(entry.key)
+        val item = entry.value
+        releaseLocksIfIdle()
+        if (message.verified) {
+            item.state = TransferStatus.COMPLETED
+            item.progress = 1f
+            item.bytesTransferred = item.size
+            addFinished(item)
+            notifyUpdate(item)
+            notifyCompleted(item)
+        } else {
+            item.state = TransferStatus.FAILED
+            item.errorMessage = "Peer verification failed"
+            addFinished(item)
+            notifyUpdate(item)
+            notifyFailed(item, "Peer checksum failure")
+        }
+    }
+
+    private suspend fun streamFile(item: TransferItem, uri: Uri) {
+        val transferId = item.id
+        try {
+            val filename = fileStreamer.getFileName(uri)
+            val (_, mimeType) = fileStreamer.getFileMetadata(uri)
+            sendCallback(FileMetaMessage(transferId, item.fileId, filename, item.size, mimeType), item.peerId)
+
+            val input = context.contentResolver.openInputStream(uri) ?: throw IllegalStateException("Cannot open $uri")
+            val digest = MessageDigest.getInstance("SHA-256")
+            var offset = 0L
+            var lastNotify = System.currentTimeMillis()
+            var windowStart = lastNotify
+            var windowBytes = 0L
+            var stopped = false
+
+            coroutineScope {
+                // Read and hash ahead of the socket so disk and network work overlap.
+                val chunks = kotlinx.coroutines.channels.Channel<ByteArray>(capacity = 6)
+                val reader = launch(Dispatchers.IO) {
+                    input.use { stream ->
+                        while (isActive) {
+                            val buffer = ByteArray(FileStreamer.CHUNK_SIZE)
+                            var read = 0
+                            while (read < buffer.size) {
+                                val n = stream.read(buffer, read, buffer.size - read)
+                                if (n < 0) break
+                                read += n
+                            }
+                            if (read <= 0) break
+                            val chunk = if (read == buffer.size) buffer else buffer.copyOf(read)
+                            digest.update(chunk)
+                            chunks.send(chunk)
+                            if (read < buffer.size) break
+                        }
+                    }
+                    chunks.close()
+                }
+
+                for (chunk in chunks) {
+                    while (pausedTransferIds.contains(transferId) && activeTransfers.containsKey(transferId)) delay(100)
+                    // Cancelled, or the other device went away.
+                    if (!activeTransfers.containsKey(transferId)) {
+                        reader.cancel()
+                        stopped = true
+                        return@coroutineScope
+                    }
+                    sendCallback(FileChunkMessage(item.fileId, offset, bytes = chunk), item.peerId)
+                    offset += chunk.size
+                    windowBytes += chunk.size
+
+                    val now = System.currentTimeMillis()
+                    val live = activeTransfers[transferId]
+                    if (live == null) {
+                        reader.cancel()
+                        stopped = true
+                        return@coroutineScope
+                    }
+                    live.bytesTransferred = offset
+                    live.progress = if (item.size > 0) minOf(0.99f, offset.toFloat() / item.size) else 0f
+                    if (now - windowStart >= 1000L) {
+                        live.speedBytesPerSec = windowBytes * 1000.0 / (now - windowStart)
+                        windowStart = now
+                        windowBytes = 0
+                    }
+                    if (now - lastNotify >= 150L || offset >= item.size) {
+                        lastNotify = now
+                        notifyUpdate(live)
+                    }
+                }
+            }
+            if (stopped) {
+                releaseLocksIfIdle()
+                return
+            }
+            if (offset != item.size) throw IllegalStateException("File changed while it was being sent")
+
+            val sha256 = digest.digest().joinToString("") { "%02x".format(it) }
+            pausedTransferIds.remove(transferId)
+            sendCallback(FileCompleteMessage(item.fileId, sha256), item.peerId)
+            activeTransfers[transferId]?.let {
+                it.state = TransferStatus.VERIFYING
+                notifyUpdate(it)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Streaming failed: ${e.message}", e)
+            pausedTransferIds.remove(transferId)
+            val failed = activeTransfers.remove(transferId) ?: return
+            sendCallback(CancelMessage(transferId), failed.peerId)
+            failed.state = TransferStatus.FAILED
+            failed.errorMessage = e.localizedMessage
+            addFinished(failed)
+            releaseLocksIfIdle()
+            notifyUpdate(failed)
+            notifyListChanged()
+            notifyFailed(failed, e.localizedMessage ?: "Stream error")
         }
     }
 
     private fun notifyUpdate(item: TransferItem) {
-        mainHandler.post {
-            for (listener in listeners) {
-                listener.onTransferUpdated(item)
-            }
-        }
+        // Hand out a copy: the original keeps changing on the network thread.
+        val snapshot = item.copy()
+        mainHandler.post { for (l in listeners) l.onTransferUpdated(snapshot) }
     }
 
     private fun notifyCompleted(item: TransferItem) {
-        mainHandler.post {
-            for (listener in listeners) {
-                listener.onTransferCompleted(item)
-            }
-        }
+        // Hand out a copy: the original keeps changing on the network thread.
+        val snapshot = item.copy()
+        mainHandler.post { for (l in listeners) l.onTransferCompleted(snapshot) }
     }
 
     private fun notifyFailed(item: TransferItem, error: String) {
-        mainHandler.post {
-            for (listener in listeners) {
-                listener.onTransferFailed(item, error)
-            }
-        }
+        // Hand out a copy: the original keeps changing on the network thread.
+        val snapshot = item.copy()
+        mainHandler.post { for (l in listeners) l.onTransferFailed(snapshot, error) }
     }
 
     fun notifyListChanged() {
-        mainHandler.post {
-            for (listener in listeners) {
-                listener.onTransfersListChanged()
-            }
-        }
+        mainHandler.post { for (l in listeners) l.onTransfersListChanged() }
     }
 }

@@ -5,6 +5,7 @@ import UserNotifications
 import Core
 import Networking
 import Crypto
+import CryptoKit
 import UI
 
 // Use NSApplication directly instead of SwiftUI @main App,
@@ -23,6 +24,7 @@ app.run()
 
 class MacDroidAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
+    private let statusDropTarget = StatusItemDropTarget()
     private var popover: NSPopover!
     private var globalEventMonitor: Any?
     private var localEventMonitor: Any?
@@ -59,6 +61,13 @@ class MacDroidAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCe
             button.action = #selector(handleStatusBarClick(_:))
             button.target = self
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            statusDropTarget.onEnter = { [weak self] in
+                guard let self = self, !self.popover.isShown else { return }
+                self.togglePopover()
+            }
+            statusDropTarget.onDrop = { [weak self] urls in self?.appState.sendFiles(urls) }
+            button.window?.registerForDraggedTypes([.fileURL])
+            button.window?.delegate = statusDropTarget
         }
 
         appState.onMasterStateChanged = { [weak self] _ in
@@ -128,6 +137,15 @@ class MacDroidAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCe
         } else if response.actionIdentifier == "DISMISS_ACTION" {
             DispatchQueue.main.async {
                 self.appState.continuityManager.dismissIncomingActivity()
+            }
+        } else if let filePath = response.notification.request.content.userInfo["filePath"] as? String {
+            DispatchQueue.main.async {
+                let url = URL(fileURLWithPath: filePath)
+                if FileManager.default.fileExists(atPath: filePath) {
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                } else {
+                    NSWorkspace.shared.open(self.appState.transferManager.downloadDirectory)
+                }
             }
         } else {
             DispatchQueue.main.async {
@@ -420,6 +438,15 @@ public struct PairingRequestInfo: Equatable {
     public let peerName: String
     public let publicKey: String
     public let pin: String
+    public var peerSessionId: String = ""
+}
+
+public enum VirtualCameraState: Equatable {
+    case installed
+    case notInstalled
+    case installing
+    case needsApproval
+    case failed(String)
 }
 
 // A state object to hold our managers and pass them to the UI
@@ -473,12 +500,39 @@ class AppState: ObservableObject {
     @Published var clipboardHistory: [ClipboardHistoryItem] = []
     @Published var isClipboardSyncEnabled: Bool = true
     @Published var isEnhancedClipboardEnabled: Bool = false
+    @Published var isAutoPasteAtCursorEnabled: Bool = false
+    @Published var isClipboardNotificationEnabled: Bool = true
+    @Published var isDeviceNotificationsEnabled: Bool = true
+    @Published var macNotificationsBlocked = false
+
+    func refreshNotificationPermission() {
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let blocked = settings.authorizationStatus == .denied || settings.alertSetting == .disabled
+            DispatchQueue.main.async { self.macNotificationsBlocked = blocked }
+        }
+    }
+
+    func openNotificationSettings() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in
+            self.refreshNotificationPermission()
+        }
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=com.dexolink.macos") {
+            NSWorkspace.shared.open(url)
+        }
+    }
     @Published var isMultiplePairedDevicesEnabled: Bool = false
     @Published var isCameraSharingEnabled: Bool = false
     @Published var isScreenSharingEnabled: Bool = false
     @Published var isDesktopModeEnabled: Bool = false
     @Published var selectedTargetDeviceId: String? = nil
     @Published var userExplicitlyDisconnected: Bool = false
+    @Published var connectedPeers: [PeerInfo] = []
+    @Published var virtualCameraState: VirtualCameraState = .notInstalled
+    @Published var isAutoTypeIncomingEnabled: Bool = false
+    @Published var tlsFingerprint: String = ""
+    /// Phones that were disconnected on purpose; we won't auto-dial them until someone reconnects.
+    var heldDeviceIds: Set<String> = []
+    private var postedNotices: Set<String> = []
     var onMasterStateChanged: ((Bool) -> Void)?
 
     var activeFeaturesCount: Int {
@@ -486,6 +540,7 @@ class AppState: ObservableObject {
         if continuityManager.isEnabled { count += 1 }
         if isClipboardSyncEnabled { count += 1 }
         if isEnhancedClipboardEnabled { count += 1 }
+        if isDeviceNotificationsEnabled { count += 1 }
         if isMultiplePairedDevicesEnabled { count += 1 }
         if isCameraSharingEnabled { count += 1 }
         if isScreenSharingEnabled { count += 1 }
@@ -496,8 +551,6 @@ class AppState: ObservableObject {
     private var pingStartTime: Date?
     private var activeScanTimer: Timer?
     private var backgroundAvailabilityTimer: Timer?
-    private var heartbeatTimer: Timer?
-    private var lastDataActivityTimestamp = Date()
 
     init() {
         let savedState = UserDefaults.standard.object(forKey: "dexolink_master_enabled") as? Bool ?? true
@@ -509,10 +562,14 @@ class AppState: ObservableObject {
         self.clipboardHistory = self.clipboardManager.history
         self.isClipboardSyncEnabled = UserDefaults.standard.object(forKey: "dexolink_clipboard_sync_enabled") as? Bool ?? true
         self.isEnhancedClipboardEnabled = self.clipboardManager.isEnhancedClipboardEnabled
+        self.isAutoPasteAtCursorEnabled = UserDefaults.standard.bool(forKey: "dexolink_auto_paste_at_cursor_enabled")
+        self.isClipboardNotificationEnabled = UserDefaults.standard.object(forKey: "dexolink_clipboard_notification_enabled") as? Bool ?? true
+        self.isDeviceNotificationsEnabled = UserDefaults.standard.object(forKey: "dexolink_device_notifications_enabled") as? Bool ?? true
         self.isMultiplePairedDevicesEnabled = UserDefaults.standard.bool(forKey: "dexolink_multiple_paired_devices_enabled")
         self.isCameraSharingEnabled = UserDefaults.standard.bool(forKey: "dexolink_camera_sharing_enabled")
         self.isScreenSharingEnabled = UserDefaults.standard.bool(forKey: "dexolink_screen_sharing_enabled")
         self.isDesktopModeEnabled = UserDefaults.standard.bool(forKey: "dexolink_desktop_mode_enabled")
+        self.isAutoTypeIncomingEnabled = UserDefaults.standard.bool(forKey: "dexolink_auto_type_incoming_enabled")
         TrustStore.shared.isMultiplePairedDevicesEnabled = self.isMultiplePairedDevicesEnabled
         if let savedAppearance = UserDefaults.standard.string(forKey: "dexolink_appearance_mode"),
            let mode = AppAppearanceMode(rawValue: savedAppearance) {
@@ -526,40 +583,80 @@ class AppState: ObservableObject {
         clipboardManager.delegate = self
         continuityManager.setConnectionManager(connectionManager)
         streamManager.setConnectionManager(connectionManager)
+        connectionManager.localDeviceId = CryptoService.shared.deviceId
         streamManager.isCameraSharingEnabled = self.isCameraSharingEnabled
         streamManager.isScreenSharingEnabled = self.isScreenSharingEnabled
         streamManager.isDesktopModeEnabled = self.isDesktopModeEnabled
         transferManager.delegate = self
 
-        // Wire camera & screen streaming to native macOS viewers
-        streamManager.onRemoteCameraFrameReceived = { [weak self] streamId, image, width, height in
-            _ = self
+        streamManager.onRemoteCameraFrameReceived = { streamId, image, width, height in
             CameraStreamWindowController.shared.updateFrame(image, width: width, height: height)
+            VirtualCameraWriter.shared.writeFrame(image: image, width: width, height: height)
         }
-        streamManager.onRemoteScreenFrameReceived = { [weak self] streamId, image, width, height in
-            _ = self
+        streamManager.onRemoteScreenFrameReceived = { streamId, image, width, height in
             ScreenStreamWindowController.shared.updateFrame(image, width: width, height: height)
         }
-        streamManager.onRemoteFrameReceived = { [weak self] streamId, image, width, height in
-            _ = self
-            let type = self?.streamManager.getStreamType(streamId: streamId)
-            if type == .screen || type == .desktopMode {
-                ScreenStreamWindowController.shared.updateFrame(image, width: width, height: height)
-            } else {
-                CameraStreamWindowController.shared.updateFrame(image, width: width, height: height)
-            }
+        streamManager.onRemoteH264FrameReceived = { streamId, data, keyframe, width, height in
+            ScreenStreamWindowController.shared.updateH264Frame(data, keyframe: keyframe, width: width, height: height)
         }
         streamManager.onRemoteStreamStarted = { [weak self] streamId, streamType in
-            let devName = self?.connectedDeviceName ?? "Connected Device"
+            let devName = self?.connectionManager.peerForStream(streamId)?.deviceName ?? self?.connectedDeviceName ?? "Connected Device"
             if streamType == "camera" {
                 CameraStreamWindowController.shared.showStream(streamId: streamId, deviceName: devName)
             } else if streamType == "screen" || streamType == "desktop_mode" {
                 ScreenStreamWindowController.shared.showStream(streamId: streamId, deviceName: devName)
             }
         }
+        CameraExtensionManager.shared.onStatusChanged = { [weak self] status in
+            self?.applyCameraExtensionStatus(status)
+        }
+        applyCameraExtensionStatus(CameraExtensionManager.shared.status)
+        tlsFingerprint = TlsIdentity.shared.localFingerprint
+        if let err = TlsIdentity.shared.errorDescription {
+            statusMessage = "TLS identity unavailable: \(err)"
+        }
+        HotKeyManager.shared.register(keyCode: 9, modifiers: KeystrokeTyper.modCommand | KeystrokeTyper.modOption | KeystrokeTyper.modControl) {
+            _ = KeystrokeTyper.typeClipboardAtCursor()
+        }
+        HotKeyManager.shared.register(keyCode: 31, modifiers: KeystrokeTyper.modCommand | KeystrokeTyper.modOption | KeystrokeTyper.modControl) { [weak self] in
+            self?.captureScreenText()
+        }
         streamManager.onRemoteStreamStopped = { _ in
             CameraStreamWindowController.shared.close()
             ScreenStreamWindowController.shared.close()
+            VirtualCameraWriter.shared.setLive(false)
+        }
+        streamManager.onOutboundFailed = { [weak self] streamId, peer, reason in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if let peer = peer {
+                    self.connectionManager.send(message: .streamStop(streamId: streamId, reason: reason), to: peer)
+                } else {
+                    self.connectionManager.send(message: .streamStop(streamId: streamId, reason: reason))
+                }
+                self.statusMessage = reason
+                self.postOnce(id: "dexolink_capture_failed", title: "Screen sharing could not start", body: reason)
+            }
+        }
+        streamManager.onInputBlocked = { [weak self] peer in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                let reason = "Allow DexoLink under System Settings > Privacy & Security > Accessibility to control this Mac."
+                if let peer = peer {
+                    self.connectionManager.send(message: .error(code: 4020, message: reason), to: peer)
+                }
+                self.statusMessage = reason
+            }
+        }
+        streamManager.onInputDisabled = { [weak self] peer in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                let reason = "To control this Mac, turn on Desktop Mode in DexoLink Settings > Advanced on the Mac."
+                if let peer = peer {
+                    self.connectionManager.send(message: .error(code: 4022, message: reason), to: peer)
+                }
+                self.statusMessage = reason
+            }
         }
         CameraStreamWindowController.shared.onClose = { [weak self] in
             guard let self = self else { return }
@@ -567,6 +664,7 @@ class AppState: ObservableObject {
             if !streamId.isEmpty {
                 self.streamManager.stopStream(streamId: streamId)
                 try? self.connectionManager.send(message: .streamStop(streamId: streamId, reason: "User closed camera viewer on Mac"))
+                VirtualCameraWriter.shared.setLive(false)
             }
         }
         CameraStreamWindowController.shared.viewModel.onFlipCameraRequested = { [weak self] in
@@ -589,20 +687,12 @@ class AppState: ObservableObject {
                 try? self.connectionManager.send(message: .streamStop(streamId: streamId, reason: "User closed screen mirror viewer on Mac"))
             }
         }
-        ScreenStreamWindowController.shared.viewModel.onSendInput = { [weak self] eventType, x, y, button, key in
+        ScreenStreamWindowController.shared.viewModel.onInput = { [weak self] eventType, x, y, button, key, modifiers, dx, dy, text in
             guard let self = self else { return }
             let streamId = ScreenStreamWindowController.shared.viewModel.streamId
-            if !streamId.isEmpty {
-                let msg = ProtocolMessage.desktopInputEvent(
-                    streamId: streamId,
-                    eventType: eventType,
-                    x: x,
-                    y: y,
-                    button: button,
-                    key: key
-                )
-                try? self.connectionManager.send(message: msg)
-            }
+            guard !streamId.isEmpty else { return }
+            self.connectionManager.send(message: .desktopInputEvent(streamId: streamId, eventType: eventType, x: x, y: y, button: button,
+                                                                    key: key, modifiers: modifiers, dx: dx, dy: dy, text: text))
         }
 
         if isEnabled {
@@ -645,9 +735,6 @@ class AppState: ObservableObject {
             }
             print("[DexoLink Master Toggle] Turned ON: Networking and discovery activated")
         } else {
-            // Turning OFF: TRUE ZERO-COST IDLE STATE
-            // 1. Disconnect active connection and stop heartbeat
-            stopHeartbeat()
             clipboardManager.direction = .disabled
             transferManager.cancelAll()
             connectionManager.disconnect()
@@ -762,6 +849,8 @@ class AppState: ObservableObject {
 
         for ptr in sequence(first: firstAddr, next: { $0.pointee.ifa_next }) {
             let interface = ptr.pointee
+            // Some interfaces (tunnels, for example) have no address at all.
+            guard interface.ifa_addr != nil else { continue }
             let addrFamily = interface.ifa_addr.pointee.sa_family
             if addrFamily == UInt8(AF_INET) {
                 let flags = Int32(interface.ifa_flags)
@@ -789,61 +878,61 @@ class AppState: ObservableObject {
         return address
     }
 
-    func startHeartbeat() {
-        stopHeartbeat()
-        lastDataActivityTimestamp = Date()
-        // Optimized: 30s interval with 5s tolerance for CPU coalescing (was 15s/2s).
-        // This lets the OS batch timer wakeups with other system timers,
-        // dramatically reducing idle CPU usage from ~5% to <1%.
-        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
-            guard let self = self, self.connectionState.isConnected else { return }
-            let idle = Date().timeIntervalSince(self.lastDataActivityTimestamp)
-            if idle >= 90.0 {
-                // Stale connection: no data or heartbeat for 90s (was 45s)
-                print("No data or heartbeat received for 90s. Disconnecting stale connection...")
-                self.connectionManager.disconnect()
-            } else if idle >= 25.0 {
-                // Only send PING if truly idle (25s threshold to account for tolerance jitter)
-                self.pingStartTime = Date()
-                self.connectionManager.send(message: .ping)
-                print("Heartbeat PING sent from macOS (idle: \(Int(idle))s)")
-            }
-            // If idle < 25s, recent data activity means connection is alive — skip PING entirely
+    func applyCameraExtensionStatus(_ status: CameraExtensionManager.Status) {
+        switch status {
+        case .installed: virtualCameraState = .installed
+        case .installing: virtualCameraState = .installing
+        case .needsApproval: virtualCameraState = .needsApproval
+        case .failed(let msg): virtualCameraState = .failed(msg)
+        case .unavailable(let msg): virtualCameraState = CameraExtensionManager.shared.isLegacyPluginInstalled ? .installed : .failed(msg)
+        case .notInstalled: virtualCameraState = CameraExtensionManager.shared.isLegacyPluginInstalled ? .installed : .notInstalled
         }
-        heartbeatTimer?.tolerance = 5.0  // 5s tolerance allows macOS to coalesce with other timers
     }
 
-    func stopHeartbeat() {
-        heartbeatTimer?.invalidate()
-        heartbeatTimer = nil
+    func refreshPeers() {
+        connectedPeers = connectionManager.connectedPeers
+        if let primary = connectionManager.primary, primary.isReady {
+            connectedDeviceName = primary.deviceName.isEmpty ? connectedDeviceName : primary.deviceName
+            connectedDeviceId = primary.deviceId.isEmpty ? connectedDeviceId : primary.deviceId
+        }
     }
 
-    func connect(to device: DiscoveredDevice) {
+    /// - Parameter automatic: true when the app reconnects by itself, which never asks a device to pair.
+    func connect(to device: DiscoveredDevice, automatic: Bool = false) {
         guard isEnabled else {
             print("Cannot connect: DexoLink is turned OFF")
             return
         }
-        if self.connectionState.isConnected {
-            print("Resetting previous connection before connecting to \(device.name)...")
+        if connectionManager.isConnected(toDevice: device.id) {
+            return
+        }
+        if !isMultiplePairedDevicesEnabled && self.connectionState.isConnected {
+            print("Replacing the current connection with \(device.name)...")
             self.connectionManager.disconnect()
         }
         userExplicitlyDisconnected = false
         print("Connecting to \(device.name)...")
         statusMessage = "Connecting to \(device.name)..."
-        if let host = device.host, let port = device.port, !host.isEmpty, port > 0 {
-            connectDirect(host: host, port: port)
-        } else if let endpoint = device.endpoint {
-            connectionManager.connect(to: endpoint)
+        if !automatic { heldDeviceIds.remove(device.id) }
+        let endpoint: NWEndpoint
+        if let host = device.host, let port = networkPort(device.port), !host.isEmpty {
+            endpoint = .hostPort(host: .init(host), port: port)
         } else {
-            let sName = device.serviceName ?? device.name
-            let ep = NWEndpoint.service(name: sName, type: "_macdroid._tcp", domain: "local.", interface: nil)
-            connectionManager.connect(to: ep)
+            endpoint = device.endpoint ?? .service(name: device.serviceName ?? device.name, type: "_macdroid._tcp", domain: "local.", interface: nil)
         }
+        connectionManager.connect(to: endpoint, userInitiated: !automatic, expectsPaired: device.isPaired)
+    }
+
+    /// Nil for anything outside 1...65535. Converting such a number directly would crash the app.
+    private func networkPort(_ value: Int?) -> NWEndpoint.Port? {
+        guard let value = value, value > 0, let raw = UInt16(exactly: value) else { return nil }
+        return NWEndpoint.Port(rawValue: raw)
     }
 
     func connectToPairedDevice(deviceId: String) {
         guard isEnabled else { return }
         userExplicitlyDisconnected = false
+        heldDeviceIds.remove(deviceId)
         let trustedList = TrustStore.shared.getTrustedDevices()
         let trustedDev = trustedList.first(where: { $0.deviceId == deviceId })
 
@@ -859,16 +948,53 @@ class AppState: ObservableObject {
         }
     }
 
+    /// Ends every session at once: tells each phone why, closes the sockets, stops screen
+    /// capture and remote input, and flips the UI to disconnected without waiting on the network.
     func disconnect() {
-        print("Disconnecting...")
-        stopHeartbeat()
+        heldDeviceIds.formUnion(connectedPeers.map { $0.deviceId }.filter { !$0.isEmpty })
         userExplicitlyDisconnected = true
         clipboardManager.direction = .disabled
         transferManager.cancelAll()
-        connectionManager.disconnect()
+        streamManager.stopAllStreams()
+        ScreenStreamWindowController.shared.close()
+        CameraStreamWindowController.shared.close()
+        VirtualCameraWriter.shared.setLive(false)
+        connectionManager.disconnect(notifyPeers: true)
+        connectedPeers = []
+        connectionState = .disconnected
         connectedDeviceName = nil
         connectedDeviceId = nil
+        pairingPin = nil
+        incomingPairingRequest = nil
         statusMessage = "Disconnected"
+    }
+
+    /// Disconnect button on a device row: ends just that phone when others stay connected.
+    func disconnect(deviceId: String) {
+        let others = connectedPeers.filter { $0.deviceId != deviceId && $0.isAuthenticated }
+        if others.isEmpty { disconnect() } else { disconnectDevice(deviceId) }
+    }
+
+    /// Disconnects one phone and keeps the others connected.
+    func disconnectDevice(_ deviceId: String) {
+        heldDeviceIds.insert(deviceId)
+        connectionManager.disconnect(device: deviceId, notifyPeer: true)
+        connectedPeers.removeAll { $0.deviceId == deviceId }
+        if connectedPeers.isEmpty {
+            connectionState = .disconnected
+            connectedDeviceName = nil
+            connectedDeviceId = nil
+            statusMessage = "Disconnected"
+        }
+    }
+
+    private func postOnce(id: String, title: String, body: String) {
+        guard !postedNotices.contains(id) else { return }
+        postedNotices.insert(id)
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
     }
 
     func setMultiplePairedDevicesEnabled(_ enabled: Bool) {
@@ -881,6 +1007,117 @@ class AppState: ObservableObject {
 
     func toggleMultiplePairedDevices() {
         setMultiplePairedDevicesEnabled(!isMultiplePairedDevicesEnabled)
+    }
+
+    public var isVirtualCameraInstalled: Bool {
+        virtualCameraState == .installed
+    }
+
+    public var virtualCameraStatusText: String {
+        switch virtualCameraState {
+        case .installed: return "Virtual Camera: ready in Zoom, Meet and Teams"
+        case .installing: return "Virtual Camera: installing..."
+        case .needsApproval: return "Virtual Camera: approve DexoLink under System Settings > General > Login Items & Extensions"
+        case .failed(let msg): return "Virtual Camera: \(msg)"
+        case .notInstalled: return "Virtual Camera: not installed"
+        }
+    }
+
+    public func installVirtualCamera() {
+        if CameraExtensionManager.shared.bundledExtensionURL != nil {
+            CameraExtensionManager.shared.install()
+            return
+        }
+        if #available(macOS 14.0, *) {
+            virtualCameraState = .failed("This build has no camera extension. Rebuild with scripts/package_dmg.sh and a Developer ID.")
+            return
+        }
+        let scriptPath = Bundle.main.bundlePath + "/Contents/Resources/install_virtual_camera.sh"
+        let pluginPath = Bundle.main.bundlePath + "/Contents/Resources/DexoLinkCamera.plugin"
+        guard FileManager.default.fileExists(atPath: scriptPath) else {
+            virtualCameraState = .failed("Camera plugin missing from app bundle")
+            return
+        }
+        let task = Process()
+        task.launchPath = "/bin/bash"
+        task.arguments = [scriptPath, pluginPath]
+        try? task.run()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            self?.applyCameraExtensionStatus(CameraExtensionManager.shared.status)
+        }
+    }
+
+    public func openVirtualCameraSettings() {
+        CameraExtensionManager.shared.openExtensionSettings()
+    }
+
+    func setAutoTypeIncomingEnabled(_ enabled: Bool) {
+        isAutoTypeIncomingEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "dexolink_auto_type_incoming_enabled")
+        if enabled && !KeystrokeTyper.isTrusted {
+            KeystrokeTyper.requestAccess()
+            statusMessage = "Typing at cursor needs Accessibility access in System Settings > Privacy & Security > Accessibility"
+        }
+    }
+
+    func typeClipboardAtCursor() {
+        if !KeystrokeTyper.isTrusted {
+            KeystrokeTyper.requestAccess()
+            statusMessage = "Grant Accessibility access to let DexoLink type into other apps"
+            return
+        }
+        statusMessage = "Typing clipboard into the active app in 2 seconds..."
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            let ok = KeystrokeTyper.typeClipboardAtCursor()
+            self?.statusMessage = ok ? "Typed clipboard text as keystrokes" : "Clipboard has no text to type"
+        }
+    }
+
+    func captureScreenText() {
+        statusMessage = "Select a screen region to read its text..."
+        ScreenTextRecognizer.captureRegionAndRecognize { [weak self] result in
+            guard let self = self else { return }
+            switch result {
+            case .success(let text):
+                self.clipboardManager.applyTextToPasteboard(text)
+                self.clipboardManager.addToHistory(text: text, isOutgoing: true)
+                self.clipboardHistory = self.clipboardManager.history
+                self.lastSyncedClipboardSnippet = text
+                self.statusMessage = "Captured \(text.count) characters of screen text"
+                if self.connectionState.isConnected {
+                    self.pushClipboardText(text)
+                }
+            case .failure(let error):
+                if case ScreenTextRecognizer.RecognizerError.cancelled = error {
+                    self.statusMessage = "Screen text capture cancelled"
+                } else if case ScreenTextRecognizer.RecognizerError.noText = error {
+                    self.statusMessage = "No readable text found in that region"
+                } else {
+                    self.statusMessage = "Text capture failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func recognizeClipboardImageText() {
+        ScreenTextRecognizer.recognizeClipboardImage { [weak self] result in
+            guard let self = self else { return }
+            if case .success(let text) = result {
+                self.clipboardManager.applyTextToPasteboard(text)
+                self.clipboardManager.addToHistory(text: text, isOutgoing: true)
+                self.clipboardHistory = self.clipboardManager.history
+                self.statusMessage = "Extracted \(text.count) characters from the clipboard image"
+                if self.connectionState.isConnected { self.pushClipboardText(text) }
+            } else {
+                self.statusMessage = "No text found in the clipboard image"
+            }
+        }
+    }
+
+    private func pushClipboardText(_ text: String) {
+        let seq = Int(Date().timeIntervalSince1970) % 100000
+        let hash = CryptoKit.SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+        connectionManager.send(message: .clipboardPush(sequenceNumber: seq, content: text, id: UUID().uuidString, hash: hash, originDeviceId: clipboardManager.getDeviceId(), timestamp: Int64(Date().timeIntervalSince1970 * 1000)))
     }
 
     func setCameraSharingEnabled(_ enabled: Bool) {
@@ -900,94 +1137,66 @@ class AppState: ObservableObject {
         print("[macOS Camera Sharing] Toggled to: \(enabled ? "ON" : "OFF")")
     }
 
-    func requestRemoteCameraStream() {
+    func requestRemoteCameraStream(from deviceId: String? = nil) {
         guard isEnabled else { return }
-        guard connectionState.isConnected else {
+        guard let peer = targetPeer(deviceId) else {
             statusMessage = "Connect to your device first"
             return
         }
         let streamId = UUID().uuidString
-        let devName = connectedDeviceName ?? "Connected Device"
-        statusMessage = "Requesting camera stream from \(devName)..."
-        streamManager.isCameraSharingEnabled = true
+        statusMessage = "Requesting camera stream from \(peer.deviceName)..."
         streamManager.registerActiveStream(streamId: streamId, type: .camera)
-        CameraStreamWindowController.shared.showStream(streamId: streamId, deviceName: devName)
-        let msg = ProtocolMessage.streamRequest(
-            streamId: streamId,
-            streamType: "camera",
-            options: ["direction": "outgoing", "sender": "mac", "action": "request_stream"]
-        )
-        try? connectionManager.send(message: msg)
+        connectionManager.bindStream(streamId, to: peer)
+        VirtualCameraWriter.shared.setLive(true)
+        CameraStreamWindowController.shared.showStream(streamId: streamId, deviceName: peer.deviceName)
+        connectionManager.send(message: .streamRequest(streamId: streamId, streamType: "camera", options: ["direction": "outgoing", "sender": "mac", "action": "request_stream"]), to: peer)
     }
 
-    func startSharingMacCameraToRemote() {
+    private func targetPeer(_ deviceId: String?) -> PeerConnection? {
+        if let id = deviceId, let p = connectionManager.peer(forDevice: id), p.isAuthenticated { return p }
+        if let p = connectionManager.primary, p.isReady, p.isAuthenticated { return p }
+        return nil
+    }
+
+    func startSharingMacCameraToRemote(to deviceId: String? = nil) {
         guard isEnabled else { return }
-        guard connectionState.isConnected else {
+        guard let peer = targetPeer(deviceId) else {
             statusMessage = "Connect to your device first"
             return
         }
         let streamId = UUID().uuidString
-        let devName = connectedDeviceName ?? "Connected Device"
-        statusMessage = "Streaming Mac camera to \(devName)..."
-        streamManager.isCameraSharingEnabled = true
-        streamManager.registerActiveStream(streamId: streamId, type: .camera)
-        _ = streamManager.handleIncomingStreamRequest(
-            streamId: streamId,
-            streamType: "camera",
-            options: ["direction": "incoming"]
-        )
+        statusMessage = "Streaming Mac camera to \(peer.deviceName)..."
+        setCameraSharingEnabled(true)
+        connectionManager.bindStream(streamId, to: peer)
+        _ = streamManager.handleIncomingStreamRequest(streamId: streamId, streamType: "camera", options: ["direction": "incoming"], from: peer)
         let myName = Host.current().localizedName ?? "MacBook"
-        let msg = ProtocolMessage.streamRequest(
-            streamId: streamId,
-            streamType: "camera",
-            options: ["direction": "outgoing", "sender": "mac", "senderName": myName, "deviceType": "laptop"]
-        )
-        try? connectionManager.send(message: msg)
+        connectionManager.send(message: .streamRequest(streamId: streamId, streamType: "camera", options: ["direction": "outgoing", "sender": "mac", "senderName": myName, "deviceType": "laptop"]), to: peer)
     }
 
-    func requestRemoteScreenStream() {
+    func requestRemoteScreenStream(from deviceId: String? = nil) {
         guard isEnabled else { return }
-        guard connectionState.isConnected else {
+        guard let peer = targetPeer(deviceId) else {
             statusMessage = "Connect to your device first"
             return
         }
         let streamId = UUID().uuidString
-        let devName = connectedDeviceName ?? "Connected Device"
-        statusMessage = "Requesting display mirror from \(devName)..."
-        streamManager.isScreenSharingEnabled = true
+        statusMessage = "Requesting display mirror from \(peer.deviceName)..."
         streamManager.registerActiveStream(streamId: streamId, type: .screen)
-        ScreenStreamWindowController.shared.showStream(streamId: streamId, deviceName: devName)
-        let msg = ProtocolMessage.streamRequest(
-            streamId: streamId,
-            streamType: "screen",
-            options: ["direction": "outgoing", "sender": "mac", "action": "request_stream"]
-        )
-        try? connectionManager.send(message: msg)
+        connectionManager.bindStream(streamId, to: peer)
+        ScreenStreamWindowController.shared.showStream(streamId: streamId, deviceName: peer.deviceName)
+        connectionManager.send(message: .streamRequest(streamId: streamId, streamType: "screen", options: ["direction": "outgoing", "sender": "mac", "action": "request_stream", "codec": "h264", "maxEdge": "1280"]), to: peer)
     }
 
-    func startSharingMacScreenToRemote() {
+    func startSharingMacScreenToRemote(to deviceId: String? = nil) {
         guard isEnabled else { return }
-        guard connectionState.isConnected else {
+        guard let peer = targetPeer(deviceId) else {
             statusMessage = "Connect to your device first"
             return
         }
-        let streamId = UUID().uuidString
-        let devName = connectedDeviceName ?? "Connected Device"
-        statusMessage = "Mirroring Mac screen to \(devName)..."
-        streamManager.isScreenSharingEnabled = true
-        streamManager.registerActiveStream(streamId: streamId, type: .screen)
-        _ = streamManager.handleIncomingStreamRequest(
-            streamId: streamId,
-            streamType: "screen",
-            options: ["direction": "incoming"]
-        )
+        setScreenSharingEnabled(true)
+        statusMessage = "Open Remote Desktop on \(peer.deviceName) to view this Mac"
         let myName = Host.current().localizedName ?? "MacBook"
-        let msg = ProtocolMessage.streamRequest(
-            streamId: streamId,
-            streamType: "screen",
-            options: ["direction": "outgoing", "sender": "mac", "senderName": myName, "deviceType": "laptop"]
-        )
-        try? connectionManager.send(message: msg)
+        connectionManager.send(message: .streamRequest(streamId: UUID().uuidString, streamType: "screen", options: ["direction": "outgoing", "sender": "mac", "senderName": myName, "deviceType": "laptop"]), to: peer)
     }
 
     func inferDeviceType(from name: String) -> String {
@@ -1033,41 +1242,35 @@ class AppState: ObservableObject {
 
     func unpair(deviceId: String? = nil) {
         if let id = deviceId {
-            print("Unpairing specific device id: \(id)...")
-            if connectedDeviceId == id {
-                stopHeartbeat()
-                userExplicitlyDisconnected = true
-                clipboardManager.direction = .disabled
-                transferManager.cancelAll()
-                connectionManager.send(message: .unpair)
-                connectionManager.disconnect()
-                connectedDeviceName = nil
-                connectedDeviceId = nil
-                pairingPin = nil
-                statusMessage = "Unpaired from device"
+            if let peer = connectionManager.peer(forDevice: id) {
+                connectionManager.send(message: .unpair, to: peer)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    self?.connectionManager.disconnect(peer: peer, reason: "unpaired")
+                }
             }
             TrustStore.shared.unpairDevice(deviceId: id)
+            statusMessage = "Unpaired device"
         } else {
             let pairedName = TrustStore.shared.getPairedDevice()?.deviceName ?? (connectedDeviceName ?? "Device")
-            print("Unpairing from \(pairedName)...")
-            stopHeartbeat()
             userExplicitlyDisconnected = true
             clipboardManager.direction = .disabled
             transferManager.cancelAll()
             connectionManager.send(message: .unpair)
             TrustStore.shared.unpairDevice()
-            connectionManager.disconnect()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                self?.connectionManager.disconnect()
+            }
             connectedDeviceName = nil
             connectedDeviceId = nil
             pairingPin = nil
             statusMessage = "Unpaired from \(pairedName)"
         }
+        refreshPeers()
     }
 
     func sendPing() {
         pingStartTime = Date()
-        connectionManager.send(message: .ping)
-        print("Ping sent to peer")
+        connectionManager.sendPing()
     }
 
     func sendClipboard() {
@@ -1078,9 +1281,19 @@ class AppState: ObservableObject {
         }
         let text = isEnhancedClipboardEnabled ? EnhancedClipboardHelper.sanitizePlainText(rawText) : rawText
         let seq = Int(Date().timeIntervalSince1970) % 100000
-        connectionManager.send(message: .clipboardPush(sequenceNumber: seq, content: text))
+        let eventId = UUID().uuidString
+        let hash = CryptoKit.SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+        let originId = clipboardManager.getDeviceId()
+        connectionManager.send(message: .clipboardPush(
+            sequenceNumber: seq,
+            content: text,
+            id: eventId,
+            hash: hash,
+            originDeviceId: originId,
+            timestamp: Int64(Date().timeIntervalSince1970 * 1000)
+        ))
         statusMessage = "Clipboard sent to \(connectedDeviceName ?? "Android")"
-        print("Clipboard pushed: \(text.prefix(30))...")
+        print("Clipboard pushed: \(text.count) chars (hash: \(hash.prefix(8)))")
     }
 
     func connectDirect(host: String, port: Int) {
@@ -1088,18 +1301,57 @@ class AppState: ObservableObject {
             print("Cannot direct connect: DexoLink is turned OFF")
             return
         }
-        if self.connectionState.isConnected {
+        if !isMultiplePairedDevicesEnabled && self.connectionState.isConnected {
             print("Already connected, skipping direct connect")
+            return
+        }
+        guard let endpointPort = networkPort(port), !host.isEmpty else {
+            statusMessage = "\(host):\(port) isn't a valid address"
             return
         }
         userExplicitlyDisconnected = false
         print("Connecting directly to \(host):\(port)...")
         statusMessage = "Connecting to \(host):\(port)..."
-        connectionManager.connect(to: .hostPort(host: .init(host), port: .init(integerLiteral: UInt16(port))))
+        connectionManager.connect(to: .hostPort(host: .init(host), port: endpointPort))
     }
 
-    func sendFile(url: URL) {
-        transferManager.sendFile(url: url)
+    private var pendingOutgoingFiles: [URL] = []
+
+    /// Sends dropped or chosen items, expanding folders. Files dropped while the phone is
+    /// away are held and sent the moment it reconnects.
+    func sendFiles(_ urls: [URL]) {
+        let files = urls.flatMap(expandForSending)
+        guard !files.isEmpty else { return }
+        if connectionManager.authenticatedPeers.isEmpty {
+            pendingOutgoingFiles.append(contentsOf: files)
+            statusMessage = files.count == 1 ? "\(files[0].lastPathComponent) will send when your phone connects" : "\(files.count) files will send when your phone connects"
+            if let paired = TrustStore.shared.getPairedDevice() {
+                heldDeviceIds.remove(paired.deviceId)
+                connectToPairedDevice(deviceId: paired.deviceId)
+            }
+            return
+        }
+        files.forEach { sendFile(url: $0) }
+    }
+
+    private func flushPendingFiles() {
+        guard !pendingOutgoingFiles.isEmpty, !connectionManager.authenticatedPeers.isEmpty else { return }
+        let files = pendingOutgoingFiles
+        pendingOutgoingFiles.removeAll()
+        files.forEach { sendFile(url: $0) }
+    }
+
+    private func expandForSending(_ url: URL) -> [URL] {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return [] }
+        guard isDir.boolValue else { return [url] }
+        let keys: [URLResourceKey] = [.isRegularFileKey]
+        guard let walker = FileManager.default.enumerator(at: url, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return [] }
+        return walker.compactMap { $0 as? URL }.filter { (try? $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true }
+    }
+
+    func sendFile(url: URL, to deviceId: String? = nil) {
+        transferManager.sendFile(url: url, to: deviceId.flatMap { connectionManager.peer(forDevice: $0) })
     }
 
     func cancelTransfer(id: String) {
@@ -1161,8 +1413,9 @@ class AppState: ObservableObject {
     }
 
     func applyClipboardSyncDirection() {
-        if case .connected = connectionState, isClipboardSyncEnabled {
+        if isClipboardSyncEnabled, !connectionManager.authenticatedPeers.isEmpty {
             clipboardManager.direction = .bidirectional
+            clipboardManager.flushPendingQueue()
         } else {
             clipboardManager.direction = .disabled
         }
@@ -1180,6 +1433,115 @@ class AppState: ObservableObject {
         setClipboardSyncEnabled(!isClipboardSyncEnabled)
     }
 
+    func setAutoPasteAtCursorEnabled(_ enabled: Bool) {
+        guard isAutoPasteAtCursorEnabled != enabled else { return }
+        isAutoPasteAtCursorEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "dexolink_auto_paste_at_cursor_enabled")
+        if enabled {
+            // Check Accessibility permission — required ONLY for Auto-Paste keystroke simulation.
+            // Clipboard sync (Android ↔ Mac) works without this permission.
+            let trusted = AXIsProcessTrusted()
+            if !trusted {
+                statusMessage = "Auto-Paste needs Accessibility access in System Settings → Privacy & Security → Accessibility. Clipboard sync continues working without it."
+                // Open System Preferences so the user can grant access with one click
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
+        print("[macOS Settings] Auto-Paste at Cursor toggled: \(enabled ? "ON" : "OFF")")
+    }
+
+    func setClipboardNotificationEnabled(_ enabled: Bool) {
+        guard isClipboardNotificationEnabled != enabled else { return }
+        isClipboardNotificationEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "dexolink_clipboard_notification_enabled")
+        print("[macOS Settings] Clipboard Notification toggled: \(enabled ? "ON" : "OFF")")
+    }
+
+    func simulatePasteKeystroke() {
+        // Auto-Paste at Cursor uses CGEvent to simulate ⌘V into the frontmost app.
+        // This feature REQUIRES macOS Accessibility permission (System Settings → Privacy
+        // & Security → Accessibility). Without it, the keystroke is silently dropped by
+        // the OS security sandbox.
+        //
+        // IMPORTANT: Clipboard sync (Android ↔ Mac) works WITHOUT Accessibility.
+        // Accessibility is ONLY needed for the optional "Auto-Paste at Cursor" feature.
+        // If permission is not granted, the clipboard is still written to NSPasteboard
+        // and the user can paste manually with ⌘V — no data is lost.
+        let trusted = AXIsProcessTrusted()
+        guard trusted else {
+            print("[macOS Auto-Paste] Skipped: Accessibility permission not granted. " +
+                  "Clipboard was still written to NSPasteboard — paste manually with ⌘V. " +
+                  "Grant access in System Settings → Privacy & Security → Accessibility to enable Auto-Paste.")
+            return
+        }
+
+        // Small delay to ensure the active destination window is focused and pasteboard committed
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            let src = CGEventSource(stateID: .combinedSessionState)
+            // Virtual key code 0x09 is 'v' in US ANSI layout
+            guard let vDown = CGEvent(keyboardEventSource: src, virtualKey: 0x09, keyDown: true),
+                  let vUp = CGEvent(keyboardEventSource: src, virtualKey: 0x09, keyDown: false) else {
+                return
+            }
+            vDown.flags = .maskCommand
+            vUp.flags = .maskCommand
+
+            vDown.post(tap: .cghidEventTap)
+            vUp.post(tap: .cghidEventTap)
+            print("[macOS Auto-Paste] Simulated Cmd+V keystroke at active cursor")
+        }
+    }
+
+    func showClipboardNotification(text: String) {
+        guard isClipboardNotificationEnabled else { return }
+        let peer = self.connectedDeviceName ?? "Android"
+        let snippet = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preview = snippet.count > 50 ? String(snippet.prefix(50)) + "..." : snippet
+
+        let content = UNMutableNotificationContent()
+        content.title = "📋 Clipboard Synced"
+        content.subtitle = "From \(peer)"
+        content.body = "\"\(preview)\"\nReady to paste (⌘V)"
+        content.categoryIdentifier = "CLIPBOARD_SYNC_CATEGORY"
+
+        let request = UNNotificationRequest(identifier: "dexolink_clipboard_\(UUID().uuidString)", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request) { error in
+            if let error = error {
+                print("[Clipboard Notification] Error: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func setDeviceNotificationsEnabled(_ enabled: Bool) {
+        guard isDeviceNotificationsEnabled != enabled else { return }
+        isDeviceNotificationsEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "dexolink_device_notifications_enabled")
+        print("[macOS Device Notifications] Toggled to: \(enabled ? "ON" : "OFF")")
+    }
+
+    func toggleDeviceNotifications() {
+        setDeviceNotificationsEnabled(!isDeviceNotificationsEnabled)
+    }
+
+    func sendDeviceNotification(appName: String, title: String, text: String) {
+        guard connectionState.isConnected else { return }
+        let id = UUID().uuidString
+        let timestamp = Int64(Date().timeIntervalSince1970 * 1000)
+        let originDeviceId = CryptoService.shared.deviceId
+        let msg = ProtocolMessage.deviceNotification(
+            id: id,
+            appName: appName,
+            title: title,
+            text: text,
+            timestamp: timestamp,
+            packageName: "com.apple.macOS",
+            originDeviceId: originDeviceId
+        )
+        connectionManager.send(message: msg)
+    }
+
     func removeDiscoveredDevice(id: String) {
         discoveryService.removeDevice(id: id)
         discoveredDevices.removeAll(where: { $0.id == id })
@@ -1188,26 +1550,41 @@ class AppState: ObservableObject {
     func acceptIncomingPairing() {
         guard let req = incomingPairingRequest else { return }
         let peerName = req.peerName
-        self.connectionManager.send(message: .pairResponse(accepted: true, publicKey: CryptoService.shared.publicKeyBase64))
-        self.pairingManager.confirmPairing()
-        self.incomingPairingRequest = nil
-        self.pairingPin = nil
-        self.applyClipboardSyncDirection()
-        self.statusMessage = "Connected to \(peerName) (Paired)"
-        
-        // Automatically stop discovery and scanning on both devices once pairing succeeds!
-        self.discoveryService.stopBrowsing()
-        self.isActivelyScanning = false
-        print("Accepted pairing with \(peerName) — stopped discovery & scanning")
+        // Only the device that asked, on the connection it asked on, can become trusted.
+        guard let peer = connectionManager.peer(withId: req.peerSessionId), peer.isReady else {
+            pairingManager.rejectPairing()
+            incomingPairingRequest = nil
+            pairingPin = nil
+            statusMessage = "\(peerName) disconnected before pairing finished"
+            return
+        }
+        pairingManager.confirmPairing()
+        TrustStore.shared.updateFingerprint(deviceId: peer.deviceId, fingerprint: peer.fingerprint)
+        connectionManager.markAuthenticated(peer)
+        connectionManager.settleDuplicates(of: peer)
+        connectionManager.send(message: .pairResponse(accepted: true, publicKey: CryptoService.shared.publicKeyBase64), to: peer)
+        incomingPairingRequest = nil
+        pairingPin = nil
+        applyClipboardSyncDirection()
+        statusMessage = "Connected to \(peerName) (Paired)"
+        if !isMultiplePairedDevicesEnabled {
+            discoveryService.stopBrowsing()
+            isActivelyScanning = false
+        }
+        refreshPeers()
     }
 
     func rejectIncomingPairing() {
         guard let req = incomingPairingRequest else { return }
         let peerName = req.peerName
-        self.connectionManager.send(message: .pairResponse(accepted: false, publicKey: "", reason: "Pairing was rejected on Mac"))
-        self.incomingPairingRequest = nil
-        self.pairingPin = nil
-        self.connectionManager.disconnect()
+        if let peer = connectionManager.peer(withId: req.peerSessionId) {
+            connectionManager.send(message: .pairResponse(accepted: false, publicKey: "", reason: "Pairing was rejected on Mac"), to: peer)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                self?.connectionManager.disconnect(peer: peer, reason: "pairing rejected")
+            }
+        }
+        incomingPairingRequest = nil
+        pairingPin = nil
         
         // If pairing is rejected or fails, continue scanning until pairing succeeds or user clicks Stop!
         if self.discoveryEnabled {
@@ -1236,13 +1613,18 @@ extension AppState: DiscoveryServiceDelegate {
                 return true
             }
 
-            if self.isEnabled, self.discoveryEnabled, !self.userExplicitlyDisconnected, case .disconnected = self.connectionState {
+            if self.isEnabled, self.discoveryEnabled, !self.userExplicitlyDisconnected {
                 let trusted = TrustStore.shared.getTrustedDevices()
-                if let matched = self.discoveredDevices.first(where: { dev in
+                let candidates = self.discoveredDevices.filter { dev in
                     dev.isOnline && trusted.contains(where: { $0.deviceId == dev.id || $0.deviceName.caseInsensitiveCompare(dev.name) == .orderedSame })
-                }) {
+                        && !self.connectionManager.isConnected(toDevice: dev.id)
+                        && !self.heldDeviceIds.contains(dev.id)
+                }
+                if self.isMultiplePairedDevicesEnabled {
+                    for dev in candidates { self.connect(to: dev, automatic: true) }
+                } else if case .disconnected = self.connectionState, let matched = candidates.first {
                     print("Discovered paired online device: \(matched.name), auto-connecting...")
-                    self.connect(to: matched)
+                    self.connect(to: matched, automatic: true)
                 }
             }
         }
@@ -1254,8 +1636,6 @@ extension AppState: DiscoveryServiceDelegate {
             connection.cancel()
             return
         }
-        // Peer is intentionally initiating connection: reset userExplicitlyDisconnected
-        self.userExplicitlyDisconnected = false
         print("Accepting incoming connection from: \(connection.endpoint)")
         connectionManager.accept(connection: connection)
     }
@@ -1265,42 +1645,36 @@ extension AppState: ConnectionManagerDelegate {
     func connectionManager(_ manager: ConnectionManager, didChangeState state: ConnectionState) {
         DispatchQueue.main.async {
             self.connectionState = state
+            self.refreshPeers()
             switch state {
             case .connected:
-                self.startHeartbeat()
                 self.statusMessage = "Connected. Handshaking..."
-                let myName = Host.current().localizedName ?? "MacBook"
-                let hello = ProtocolMessage.hello(version: 2, deviceId: CryptoService.shared.deviceId, deviceName: myName)
-                self.connectionManager.send(message: hello)
                 self.applyClipboardSyncDirection()
             case .authenticated:
-                self.startHeartbeat()
                 self.applyClipboardSyncDirection()
-                self.statusMessage = "Connected to \(self.connectedDeviceName ?? "Device") (Paired)"
-                // Automatically stop discovery, beacons, and scanning once connected & authenticated to save battery
-                self.discoveryService.stopBrowsing()
-                UDPBeaconService.shared.pauseBroadcasting()
-                self.isActivelyScanning = false
+                self.flushPendingFiles()
+                let names = self.connectedPeers.filter { $0.isAuthenticated }.map { $0.deviceName }
+                self.statusMessage = names.count > 1 ? "Connected to \(names.count) devices" : "Connected to \(names.first ?? self.connectedDeviceName ?? "Device") (Paired)"
+                if !self.isMultiplePairedDevicesEnabled {
+                    self.discoveryService.stopBrowsing()
+                    UDPBeaconService.shared.pauseBroadcasting()
+                    self.isActivelyScanning = false
+                }
             case .transferring:
                 self.statusMessage = "Transferring..."
             case .disconnected:
-                self.stopHeartbeat()
                 self.connectedDeviceName = nil
                 self.connectedDeviceId = nil
                 self.pairingPin = nil
                 self.incomingPairingRequest = nil
                 self.statusMessage = self.isEnabled ? "Disconnected" : "DexoLink is Off"
                 self.clipboardManager.direction = .disabled
-                // If discovery is enabled and master enabled, resume beacons and browsing
                 if self.isEnabled && self.discoveryEnabled {
                     UDPBeaconService.shared.resumeBroadcasting(activeBurst: true)
-                    if !TrustStore.shared.hasPairedDevice() {
-                        self.discoveryService.startBrowsing()
-                        self.isActivelyScanning = true
-                    }
+                    self.discoveryService.startBrowsing()
+                    self.isActivelyScanning = true
                 }
             case .failed(let err):
-                self.stopHeartbeat()
                 self.connectedDeviceId = nil
                 self.pairingPin = nil
                 self.incomingPairingRequest = nil
@@ -1308,10 +1682,8 @@ extension AppState: ConnectionManagerDelegate {
                 self.clipboardManager.direction = .disabled
                 if self.isEnabled && self.discoveryEnabled {
                     UDPBeaconService.shared.resumeBroadcasting(activeBurst: true)
-                    if !TrustStore.shared.hasPairedDevice() {
-                        self.discoveryService.startBrowsing()
-                        self.isActivelyScanning = true
-                    }
+                    self.discoveryService.startBrowsing()
+                    self.isActivelyScanning = true
                 }
             case .connecting:
                 self.statusMessage = "Connecting..."
@@ -1319,261 +1691,432 @@ extension AppState: ConnectionManagerDelegate {
         }
     }
 
-    func connectionManager(_ manager: ConnectionManager, didReceiveMessage message: ProtocolMessage) {
-        DispatchQueue.main.async { [weak self] in
-            self?.handleProtocolMessage(message)
+    func connectionManager(_ manager: ConnectionManager, peerDidConnect peer: PeerConnection) {
+        let myName = Host.current().localizedName ?? "MacBook"
+        manager.send(message: .hello(version: 3, deviceId: CryptoService.shared.deviceId, deviceName: myName, caps: PeerCaps.local, platform: "mac"), to: peer)
+        refreshPeers()
+    }
+
+    func connectionManager(_ manager: ConnectionManager, peerDidDisconnect peer: PeerConnection, reason: String?) {
+        let stillConnected = connectionManager.isConnected(toDevice: peer.deviceId)
+        transferManager.failTransfers(for: peer, deviceGone: peer.isAuthenticated && !stillConnected)
+        streamManager.stopStreams(for: peer)
+        if incomingPairingRequest?.peerSessionId == peer.id {
+            incomingPairingRequest = nil
+            pairingPin = nil
+        }
+        if !peer.deviceName.isEmpty {
+            print("Peer \(peer.deviceName) disconnected\(reason.map { ": \($0)" } ?? "")")
+        }
+        refreshPeers()
+        reconnectAfterDrop(peer, reason: reason)
+    }
+
+    /// A network blip shouldn't wait for the next mDNS announcement: retry the phone right away.
+    private func reconnectAfterDrop(_ peer: PeerConnection, reason: String?) {
+        let deliberate = ["closed by", "disconnected", "unpaired", "duplicate", "identity", "rejected"]
+        let text = (reason ?? "").lowercased()
+        guard peer.isAuthenticated, !peer.deviceId.isEmpty, !deliberate.contains(where: { text.contains($0) }),
+              !heldDeviceIds.contains(peer.deviceId), !userExplicitlyDisconnected, isEnabled else { return }
+        let deviceId = peer.deviceId
+        for delay in [0.4, 1.5, 4.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self = self, !self.connectionManager.isConnected(toDevice: deviceId),
+                      !self.heldDeviceIds.contains(deviceId), !self.userExplicitlyDisconnected else { return }
+                if let dev = self.discoveredDevices.first(where: { $0.id == deviceId }) {
+                    self.connect(to: dev, automatic: true)
+                }
+            }
         }
     }
 
-    private func handleProtocolMessage(_ message: ProtocolMessage) {
-        self.lastDataActivityTimestamp = Date()
+    func connectionManagerPeersDidChange(_ manager: ConnectionManager) {
+        refreshPeers()
+    }
+
+    func connectionManager(_ manager: ConnectionManager, didReceiveMessage message: ProtocolMessage, from peer: PeerConnection) {
         switch message {
-        case let .hello(_, deviceId, deviceName):
-            self.connectedDeviceName = deviceName
-            self.connectedDeviceId = deviceId
-            self.connectedDeviceType = self.discoveredDevices.first(where: { $0.id == deviceId })?.deviceType ?? self.inferDeviceType(from: deviceName)
-            let myName = Host.current().localizedName ?? "MacBook"
-            let isTrusted = TrustStore.shared.isPaired(deviceId: deviceId, deviceName: deviceName)
+        case .fileChunkBinary, .fileChunk:
+            guard peer.isAuthenticated else { return }
+            transferManager.handleMessage(message, from: peer)
+            return
+        case let .streamFrameBinary(streamId, _, codec, width, height, keyframe, bytes):
+            guard peer.isAuthenticated else { return }
+            streamManager.handleIncomingFrame(streamId: streamId, codec: codec, width: width, height: height, keyframe: keyframe, bytes: bytes)
+            return
+        case let .streamFrame(streamId, sequence, format, width, height, data, _):
+            guard peer.isAuthenticated else { return }
+            streamManager.handleIncomingStreamFrame(streamId: streamId, sequence: sequence, format: format, width: width, height: height, data: data)
+            return
+        default:
+            break
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.handleProtocolMessage(message, from: peer)
+        }
+    }
 
-            if isTrusted {
-                self.statusMessage = "Paired with \(deviceName) (Trusted) • Syncing"
-                self.applyClipboardSyncDirection()
-                let ack = ProtocolMessage.helloAck(
-                    version: 2,
-                    deviceId: CryptoService.shared.deviceId,
-                    deviceName: myName,
-                    paired: true
-                )
-                self.connectionManager.send(message: ack)
-                // Stop discovery since we are paired and connected
-                self.discoveryService.stopBrowsing()
-                self.isActivelyScanning = false
-                print("Hello received from paired device \(deviceName) — sent HelloAck(paired: true)")
-            } else {
-                self.statusMessage = "Handshaking with \(deviceName)..."
-                let ack = ProtocolMessage.helloAck(
-                    version: 2,
-                    deviceId: CryptoService.shared.deviceId,
-                    deviceName: myName,
-                    paired: false
-                )
-                self.connectionManager.send(message: ack)
-                print("Sent HelloAck(paired: false) to \(deviceName)")
-            }
-
-        case let .helloAck(_, deviceId, deviceName, paired):
-            self.connectedDeviceName = deviceName
-            self.connectedDeviceId = deviceId
-            self.connectedDeviceType = self.discoveredDevices.first(where: { $0.id == deviceId })?.deviceType ?? self.inferDeviceType(from: deviceName)
-            if paired {
-                self.statusMessage = "Connected to \(deviceName) • Syncing"
-                self.applyClipboardSyncDirection()
-                if !TrustStore.shared.isPaired(deviceId: deviceId, deviceName: deviceName) {
-                    TrustStore.shared.setPairedDevice(
-                        TrustedDevice(deviceId: deviceId, deviceName: deviceName, publicKeyBase64: "", pairedAt: Date())
-                    )
+    private func admit(_ peer: PeerConnection) -> Bool {
+        if !isMultiplePairedDevicesEnabled {
+            if let other = connectedPeers.first(where: { $0.id != peer.id && $0.isAuthenticated && $0.deviceId != peer.deviceId }) {
+                connectionManager.send(message: .error(code: ConnectionManager.errorSingleDevice, message: "This Mac is connected to \(other.deviceName). Enable Multiple Paired Devices on the Mac to connect more devices."), to: peer)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    self?.connectionManager.disconnect(peer: peer, reason: "single device mode")
                 }
-                self.discoveryService.stopBrowsing()
-                self.isActivelyScanning = false
-                print("HelloAck(paired: true) received from \(deviceName)")
+                return false
+            }
+        }
+        return true
+    }
+
+    private enum PeerTrust { case trusted, unknown, mismatch }
+
+    /// Decides trust from the TLS certificate the peer proved it owns. Device ids and names are
+    /// announced on the network, so matching those alone would let anyone pose as the paired phone.
+    private func checkTrust(_ peer: PeerConnection) -> PeerTrust {
+        guard !peer.fingerprint.isEmpty else { return .unknown }
+        if let pinned = TrustStore.shared.device(withFingerprint: peer.fingerprint) {
+            TrustStore.shared.changeDeviceId(from: pinned.deviceId, to: peer.deviceId)
+            return .trusted
+        }
+        guard let known = TrustStore.shared.getTrustedDevices().first(where: { $0.deviceId == peer.deviceId }) else { return .unknown }
+        if (known.certFingerprint ?? "").isEmpty {
+            // Paired by a version that didn't store certificates yet: remember it now.
+            TrustStore.shared.updateFingerprint(deviceId: peer.deviceId, fingerprint: peer.fingerprint)
+            return .trusted
+        }
+        return .mismatch
+    }
+
+    private func refuseIdentity(_ peer: PeerConnection) {
+        print("[TLS] Identity mismatch for \(peer.deviceName): certificate changed since pairing")
+        connectionManager.send(message: .error(code: ConnectionManager.errorIdentityMismatch, message: "Certificate does not match the device paired earlier. Unpair and pair again."), to: peer)
+        statusMessage = "Refused \(peer.deviceName): its security certificate changed. Unpair and pair again."
+        let content = UNMutableNotificationContent()
+        content.title = "Connection refused: \(peer.deviceName)"
+        content.body = "This device presented a different certificate than when it was paired. Unpair and pair again if you trust it."
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "dexolink_identity_\(peer.deviceId)", content: content, trigger: nil))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            self?.connectionManager.disconnect(peer: peer, reason: "identity mismatch")
+        }
+    }
+
+    /// Shared start of HELLO and HELLO_ACK: records who the peer says it is and checks that claim.
+    /// Returns nil when the connection was refused, otherwise whether it is a paired device.
+    private func identify(_ peer: PeerConnection, deviceId: String, deviceName: String, caps: [String], platform: String) -> Bool? {
+        // The id can't be empty, ours, or change during a session.
+        guard !deviceId.isEmpty, deviceId != CryptoService.shared.deviceId, peer.deviceId.isEmpty || peer.deviceId == deviceId else {
+            connectionManager.disconnect(peer: peer, reason: "invalid device id")
+            return nil
+        }
+        connectionManager.updatePeer(peer, deviceId: deviceId, deviceName: String(deviceName.prefix(100)), caps: caps, platform: platform)
+        let trusted: Bool
+        switch peer.isAuthenticated ? .trusted : checkTrust(peer) {
+        case .trusted:
+            trusted = true
+        case .unknown:
+            trusted = false
+        case .mismatch:
+            refuseIdentity(peer)
+            return nil
+        }
+        if trusted {
+            connectionManager.settleDuplicates(of: peer)
+        } else if connectionManager.isConnected(toDevice: deviceId) {
+            // An unproven connection must never push out the real one.
+            connectionManager.disconnect(peer: peer, reason: "duplicate session")
+            return nil
+        }
+        guard admit(peer) else { return nil }
+        if trusted || connectionManager.authenticatedPeers.isEmpty {
+            connectedDeviceName = peer.deviceName
+            connectedDeviceId = deviceId
+            connectedDeviceType = discoveredDevices.first(where: { $0.id == deviceId })?.deviceType ?? inferDeviceType(from: deviceName)
+        }
+        return trusted
+    }
+
+    private func handleProtocolMessage(_ message: ProtocolMessage, from peer: PeerConnection) {
+        let myName = Host.current().localizedName ?? "MacBook"
+        // Everything except the handshake requires a paired, authenticated session.
+        guard peer.isAuthenticated || message.isHandshake else {
+            print("Ignoring \(message) from unpaired peer \(peer.address)")
+            return
+        }
+        switch message {
+        case let .hello(_, deviceId, deviceName, caps, platform):
+            guard let trusted = identify(peer, deviceId: deviceId, deviceName: deviceName, caps: caps, platform: platform) else { return }
+            if trusted && peer.isIncoming {
+                // The phone reconnected on purpose, so earlier disconnects no longer count.
+                heldDeviceIds.remove(deviceId)
+                userExplicitlyDisconnected = false
+            }
+            connectionManager.send(message: .helloAck(version: 3, deviceId: CryptoService.shared.deviceId, deviceName: myName, paired: trusted, caps: PeerCaps.local, platform: "mac"), to: peer)
+            if trusted {
+                connectionManager.markAuthenticated(peer)
+                statusMessage = "Paired with \(deviceName) (Trusted) • Syncing"
+                applyClipboardSyncDirection()
             } else {
-                if !self.connectionManager.isIncoming {
-                    if !self.discoveryEnabled {
-                        print("Discovery is stopped: Suppressing pair request to \(deviceName)")
-                    } else if self.isMultiplePairedDevicesEnabled || !TrustStore.shared.hasPairedDevice() {
-                        self.statusMessage = "Pairing request sent to \(deviceName)..."
-                        self.connectionManager.send(message: .pairRequest(publicKey: CryptoService.shared.publicKeyBase64))
-                        print("HelloAck(paired: false) received from \(deviceName) — Mac initiated PairRequest")
-                    } else {
-                        print("Cannot pair with \(deviceName): Already paired with \(TrustStore.shared.getPairedDevice()?.deviceName ?? "") (Multiple Paired Devices is OFF)")
-                    }
+                statusMessage = "Handshaking with \(deviceName)..."
+            }
+            refreshPeers()
+
+        case let .helloAck(_, deviceId, deviceName, paired, caps, platform):
+            guard let trusted = identify(peer, deviceId: deviceId, deviceName: deviceName, caps: caps, platform: platform) else { return }
+            // The peer saying "we are paired" is not proof: this Mac must know its certificate too.
+            if paired && trusted {
+                connectionManager.markAuthenticated(peer)
+                statusMessage = "Connected to \(deviceName) • Syncing"
+                applyClipboardSyncDirection()
+            } else if !peer.isIncoming {
+                if !peer.userInitiated || (peer.expectsPairedDevice && !trusted) {
+                    // Never ask an unexpected device to pair; whoever answers would become trusted.
+                    peer.isAuthenticated = false
+                    heldDeviceIds.insert(deviceId)
+                    connectionManager.disconnect(peer: peer, reason: "not paired")
+                    statusMessage = trusted
+                        ? "\(deviceName) is no longer paired with this Mac. Click Connect to pair again."
+                        : "\(deviceName) isn't the device you paired earlier. Unpair it, then pair again."
+                } else if !discoveryEnabled {
+                    print("Discovery is stopped: not pairing with \(deviceName)")
+                } else if isMultiplePairedDevicesEnabled || !TrustStore.shared.hasPairedDevice() || trusted {
+                    statusMessage = "Pairing request sent to \(deviceName)..."
+                    peer.isAuthenticated = false
+                    peer.isPairing = true
+                    peer.pairRequestSent = true
+                    connectionManager.send(message: .pairRequest(publicKey: CryptoService.shared.publicKeyBase64), to: peer)
                 } else {
-                    print("Received HelloAck as receiver from \(deviceName) — awaiting incoming PairRequest")
+                    statusMessage = "Already paired with \(TrustStore.shared.getPairedDevice()?.deviceName ?? "another device"). Enable Multiple Paired Devices to add \(deviceName)."
                 }
             }
+            refreshPeers()
 
         case let .pairRequest(publicKey):
-            let peerName = self.connectedDeviceName ?? "Device"
-            let peerId = self.connectedDeviceId ?? peerName
-
-            // 1. If discovery is stopped, suppress notifications and reject:
-            if !self.discoveryEnabled {
-                print("Discovery is stopped: Suppressing pairing request and rejecting connection from \(peerName)")
-                self.connectionManager.send(message: .pairResponse(
-                    accepted: false,
-                    publicKey: "",
-                    reason: "Discovery is currently disabled on this Mac."
-                ))
-                self.statusMessage = "Rejected pairing request (Discovery Stopped)"
+            let peerName = peer.deviceName.isEmpty ? "Device" : peer.deviceName
+            let peerId = peer.deviceId
+            guard !peerId.isEmpty else {
+                connectionManager.disconnect(peer: peer, reason: "pairing request before hello")
                 return
             }
-
-            // 2. Strict 1-device policy: check if Mac is already paired with another device
-            if !self.isMultiplePairedDevicesEnabled, let paired = TrustStore.shared.getPairedDevice(), paired.deviceName != peerName && paired.deviceId != peerId {
-                print("Pairing request from \(peerName) rejected: Mac already paired with \(paired.deviceName) (Multiple Paired Devices is OFF)")
-                self.connectionManager.send(message: .pairResponse(
-                    accepted: false,
-                    publicKey: "",
-                    reason: "Mac is already paired with '\(paired.deviceName)'. In accordance with DexoLink's strict one-device policy, please unpair first or enable Multiple Paired Devices in Settings."
-                ))
-                self.statusMessage = "Rejected pairing from \(peerName) (Already paired with \(paired.deviceName))"
+            if let current = incomingPairingRequest, current.peerSessionId != peer.id, connectionManager.peer(withId: current.peerSessionId) != nil {
+                connectionManager.send(message: .pairResponse(accepted: false, publicKey: "", reason: "Another device is being paired right now. Try again in a moment."), to: peer)
                 return
             }
-
-            self.pairingManager.initiatePairing(peerId: peerId, peerName: peerName, peerKeyBase64: publicKey)
+            if !discoveryEnabled {
+                connectionManager.send(message: .pairResponse(accepted: false, publicKey: "", reason: "Discovery is currently disabled on this Mac."), to: peer)
+                statusMessage = "Rejected pairing request (Discovery Stopped)"
+                return
+            }
+            if !isMultiplePairedDevicesEnabled, let paired = TrustStore.shared.getPairedDevice(), paired.deviceName != peerName && paired.deviceId != peerId {
+                connectionManager.send(message: .pairResponse(accepted: false, publicKey: "", reason: "Mac is already paired with '\(paired.deviceName)'. Unpair first or enable Multiple Paired Devices in Settings."), to: peer)
+                statusMessage = "Rejected pairing from \(peerName) (already paired with \(paired.deviceName))"
+                return
+            }
+            pairingManager.initiatePairing(peerId: peerId, peerName: peerName, peerKeyBase64: publicKey)
             var pin = ""
-            if case .waitingForPin(let p) = self.pairingManager.state {
+            if case .waitingForPin(let p) = pairingManager.state {
                 pin = p
-                self.pairingPin = p
+                pairingPin = p
             }
-
-            self.incomingPairingRequest = PairingRequestInfo(peerName: peerName, publicKey: publicKey, pin: pin)
-            self.statusMessage = "Pairing request from \(peerName) • Awaiting approval"
-
-            // Send system notification with Accept and Reject actions
+            peer.isPairing = true
+            connectionManager.makePrimary(peer)
+            incomingPairingRequest = PairingRequestInfo(peerName: peerName, publicKey: publicKey, pin: pin, peerSessionId: peer.id)
+            statusMessage = "Pairing request from \(peerName) • Awaiting approval"
             let content = UNMutableNotificationContent()
             content.title = "DexoLink: Pairing Request"
-            content.body = "\(peerName) wants to pair with your Mac. Accept connection?"
+            content.body = "\(peerName) wants to pair with your Mac. Code \(pin). Accept connection?"
             content.sound = .default
             content.categoryIdentifier = "PAIRING_CATEGORY"
-            let req = UNNotificationRequest(identifier: "dexolink_pairing_\(peerName)", content: content, trigger: nil)
-            UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
-            print("Sent pairing notification with Accept/Reject for \(peerName)")
+            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "dexolink_pairing_\(peerName)", content: content, trigger: nil), withCompletionHandler: nil)
 
         case let .pairResponse(accepted, publicKey, reason):
-            let peerName = self.connectedDeviceName ?? "Device"
-            let peerId = self.connectedDeviceId ?? peerName
+            let peerName = peer.deviceName.isEmpty ? "Device" : peer.deviceName
+            let peerId = peer.deviceId
+            guard peer.pairRequestSent else {
+                print("Ignoring a pairing answer from \(peer.address): this Mac never asked")
+                return
+            }
+            peer.pairRequestSent = false
+            peer.isPairing = false
             if accepted {
-                self.pairingManager.initiatePairing(peerId: peerId, peerName: peerName, peerKeyBase64: publicKey)
-                self.pairingManager.confirmPairing()
-                self.pairingPin = nil
-                self.applyClipboardSyncDirection()
-                self.statusMessage = "Connected to \(peerName) (Paired)"
-                
-                // Automatically stop discovery and scanning on both devices once pairing succeeds!
-                self.discoveryService.stopBrowsing()
-                self.isActivelyScanning = false
-                print("Completed pairing with \(peerName) — stopped scanning")
+                pairingManager.initiatePairing(peerId: peerId, peerName: peerName, peerKeyBase64: publicKey)
+                pairingManager.confirmPairing()
+                TrustStore.shared.updateFingerprint(deviceId: peerId, fingerprint: peer.fingerprint)
+                connectionManager.markAuthenticated(peer)
+                connectionManager.settleDuplicates(of: peer)
+                pairingPin = nil
+                applyClipboardSyncDirection()
+                statusMessage = "Connected to \(peerName) (Paired)"
+                if !isMultiplePairedDevicesEnabled {
+                    discoveryService.stopBrowsing()
+                    isActivelyScanning = false
+                }
             } else {
                 let msg = reason ?? "Pairing declined by \(peerName)"
-                self.statusMessage = msg
-                print("Pairing declined by \(peerName): \(msg)")
-                self.connectionManager.disconnect()
-                
-                // If pairing is rejected or fails, continue scanning until pairing succeeds or user clicks Stop!
-                if self.discoveryEnabled {
-                    self.discoveryService.startBrowsing()
-                    self.isActivelyScanning = true
-                    self.statusMessage = "Pairing rejected: \(msg). Continuing discovery..."
+                statusMessage = msg
+                heldDeviceIds.insert(peerId)
+                connectionManager.disconnect(peer: peer, reason: "pairing declined")
+                if discoveryEnabled {
+                    discoveryService.startBrowsing()
+                    isActivelyScanning = true
+                    statusMessage = "Pairing rejected: \(msg). Continuing discovery..."
                 }
             }
+            refreshPeers()
 
         case .unpair:
-            let peer = self.connectedDeviceName ?? "Device"
-            print("Peer \(peer) requested unpair")
-            self.userExplicitlyDisconnected = true
-            self.clipboardManager.direction = .disabled
-            self.transferManager.cancelAll()
-            TrustStore.shared.unpairDevice()
-            self.connectionManager.disconnect()
-            self.connectedDeviceName = nil
-            self.pairingPin = nil
-            self.statusMessage = "\(peer) unpaired"
+            let name = peer.deviceName.isEmpty ? "Device" : peer.deviceName
+            print("\(name) requested unpair")
+            TrustStore.shared.unpairDevice(deviceId: peer.deviceId)
+            transferManager.failTransfers(for: peer)
+            connectionManager.disconnect(peer: peer, reason: "unpaired")
+            statusMessage = "\(name) unpaired"
+            refreshPeers()
 
-            case .ping:
-                self.connectionManager.send(message: .pong)
-
-            case .pong:
-                if let start = self.pingStartTime {
-                    let latency = Int(Date().timeIntervalSince(start) * 1000)
-                    self.lastPingLatencyMs = latency
-                    self.statusMessage = "Ping reply: \(latency)ms"
-                    print("Pong received in \(latency)ms")
+        case .ping, .pong:
+            if case .pong = message, let latency = peer.latencyMs {
+                lastPingLatencyMs = latency
+                if pingStartTime != nil {
+                    statusMessage = "Ping reply from \(peer.deviceName): \(latency)ms"
+                    pingStartTime = nil
                 }
-
-            case let .clipboardMode(mode):
-                print("[macOS Clipboard Mode] Received sync mode change from peer: \(mode)")
-                switch mode {
-                case "android_to_mac":
-                    self.clipboardManager.direction = .receiveOnly
-                    self.statusMessage = "Mode: Android → Mac (Receive Only)"
-                case "mac_to_android":
-                    self.clipboardManager.direction = .sendOnly
-                    self.statusMessage = "Mode: Mac → Android (Send Only)"
-                default:
-                    self.clipboardManager.direction = self.isClipboardSyncEnabled ? .bidirectional : .disabled
-                    self.statusMessage = "Mode: Two-Way Sync Active"
-                }
-
-            case .clipboardPush, .clipboardAck:
-                self.clipboardManager.handleMessage(message)
-
-            case .continuityActivity, .continuityAck, .continuityDismiss, .continuityState:
-                self.continuityManager.handleMessage(message)
-
-            case let .streamFrame(streamId, sequence, format, width, height, data):
-                self.streamManager.handleIncomingStreamFrame(streamId: streamId, sequence: sequence, format: format, width: width, height: height, data: data)
-
-            case let .streamResponse(streamId, streamType, accepted, reason):
-                let devName = self.connectedDeviceName ?? "Connected Device"
-                if accepted {
-                    if streamType == "camera" {
-                        CameraStreamWindowController.shared.showStream(streamId: streamId, deviceName: devName)
-                        self.statusMessage = "Streaming camera from \(devName)"
-                    } else if streamType == "screen" || streamType == "desktop_mode" {
-                        ScreenStreamWindowController.shared.showStream(streamId: streamId, deviceName: devName)
-                        self.statusMessage = "Screen mirroring with \(devName)"
-                    }
-                } else {
-                    self.statusMessage = "\(streamType.capitalized) stream rejected: \(reason ?? "unknown error")"
-                }
-
-            case let .streamRequest(streamId, streamType, options):
-                let resp = self.streamManager.handleIncomingStreamRequest(streamId: streamId, streamType: streamType, options: options)
-                try? self.connectionManager.send(message: resp)
-                let devName = self.connectedDeviceName ?? "Connected Device"
-                let isRemoteFeed = options?["direction"] == "outgoing" || options?["sender"] == "android" || options?["sender"] == "windows"
-                if isRemoteFeed {
-                    if streamType == "camera" {
-                        CameraStreamWindowController.shared.showStream(streamId: streamId, deviceName: devName)
-                    } else if streamType == "screen" || streamType == "desktop_mode" {
-                        ScreenStreamWindowController.shared.showStream(streamId: streamId, deviceName: devName)
-                    }
-                }
-
-            case let .desktopInputEvent(streamId, eventType, x, y, button, key):
-                self.streamManager.handleDesktopInput(streamId: streamId, eventType: eventType, x: x, y: y, button: button, key: key)
-
-            case let .streamStop(streamId, _):
-                self.streamManager.stopStream(streamId: streamId)
-                CameraStreamWindowController.shared.close()
-                ScreenStreamWindowController.shared.close()
-
-            case let .webrtcSignal(streamId, streamType, signalType, sdp, candidate, sdpMid, sdpMLineIndex, options):
-                WebRtcSignalingManager.shared.handleIncomingSignal(
-                    streamId: streamId,
-                    streamType: streamType,
-                    signalType: signalType,
-                    sdp: sdp,
-                    candidate: candidate,
-                    sdpMid: sdpMid,
-                    sdpMLineIndex: sdpMLineIndex,
-                    options: options,
-                    connectionManager: self.connectionManager
-                )
-
-            default:
-                self.transferManager.handleMessage(message)
             }
+
+        case let .error(code, text):
+            // A stranger that dialled us doesn't get to put text on the screen.
+            guard peer.isAuthenticated || !peer.isIncoming else { return }
+            statusMessage = "\(peer.deviceName.isEmpty ? "Peer" : peer.deviceName): \(text.prefix(200))"
+            print("Peer error [\(code)]: \(text)")
+
+        case let .clipboardMode(mode):
+            switch mode {
+            case "android_to_mac":
+                clipboardManager.direction = .receiveOnly
+                statusMessage = "Mode: Android → Mac (Receive Only)"
+            case "mac_to_android":
+                clipboardManager.direction = .sendOnly
+                statusMessage = "Mode: Mac → Android (Send Only)"
+            default:
+                clipboardManager.direction = isClipboardSyncEnabled ? .bidirectional : .disabled
+                statusMessage = "Mode: Two-Way Sync Active"
+            }
+
+        case .clipboardPush, .clipboardAck, .clipboardImageMeta, .clipboardImageChunk, .clipboardImageComplete:
+            clipboardManager.handleMessage(message)
+            if case let .clipboardPush(seq, content, id, hash, origin, ts) = message, isMultiplePairedDevicesEnabled {
+                for other in connectedPeers where other.isAuthenticated && other.id != peer.id {
+                    if let p = connectionManager.peer(withId: other.id) {
+                        connectionManager.send(message: .clipboardPush(sequenceNumber: seq, content: content, id: id, hash: hash, originDeviceId: origin, timestamp: ts), to: p)
+                    }
+                }
+            }
+
+        case let .deviceNotification(id, appName, title, text, _, _, _):
+            connectionManager.send(message: .deviceNotificationAck(id: id), to: peer)
+            guard isDeviceNotificationsEnabled else { return }
+            let content = UNMutableNotificationContent()
+            content.title = connectedPeers.filter({ $0.isAuthenticated }).count > 1 ? "\(appName) • \(peer.deviceName)" : appName
+            if !title.isEmpty && title != appName { content.subtitle = title }
+            content.body = text
+            content.sound = .default
+            UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "device_notif_\(id)", content: content, trigger: nil))
+
+        case let .deviceNotificationDismiss(id):
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["device_notif_\(id)"])
+
+        case .deviceNotificationAck:
+            break
+
+        case .continuityActivity, .continuityAck, .continuityDismiss, .continuityState:
+            continuityManager.handleMessage(message)
+
+        case let .streamResponse(streamId, streamType, accepted, reason):
+            if accepted {
+                if streamType == "camera" {
+                    CameraStreamWindowController.shared.showStream(streamId: streamId, deviceName: peer.deviceName)
+                    statusMessage = "Streaming camera from \(peer.deviceName)"
+                } else if streamType == "screen" || streamType == "desktop_mode" {
+                    ScreenStreamWindowController.shared.showStream(streamId: streamId, deviceName: peer.deviceName)
+                    statusMessage = "Screen mirroring with \(peer.deviceName)"
+                }
+            } else {
+                statusMessage = "\(streamType.capitalized) stream rejected: \(reason ?? "unknown error")"
+                streamManager.stopStream(streamId: streamId, notifyViewer: false)
+                if streamType == "camera" {
+                    CameraStreamWindowController.shared.close()
+                } else {
+                    ScreenStreamWindowController.shared.showError(reason ?? "\(peer.deviceName) declined screen sharing")
+                }
+            }
+
+        case let .streamRequest(streamId, streamType, options):
+            if options?["action"] == "switch_camera" { return }
+            if let resp = streamManager.handleIncomingStreamRequest(streamId: streamId, streamType: streamType, options: options, from: peer) {
+                connectionManager.send(message: resp, to: peer)
+                if case let .streamResponse(_, _, accepted, _) = resp, accepted, options?["direction"] == "outgoing", options?["action"] != "request_stream" {
+                    if streamType == "camera" {
+                        VirtualCameraWriter.shared.setLive(true)
+                        CameraStreamWindowController.shared.showStream(streamId: streamId, deviceName: peer.deviceName)
+                    } else {
+                        ScreenStreamWindowController.shared.showStream(streamId: streamId, deviceName: peer.deviceName)
+                    }
+                }
+            }
+
+        case let .desktopInputEvent(streamId, eventType, x, y, button, key, modifiers, dx, dy, text):
+            streamManager.handleDesktopInput(streamId: streamId, eventType: eventType, x: x, y: y, button: button, key: key, modifiers: modifiers, dx: dx, dy: dy, text: text, from: peer)
+
+        case .disconnect:
+            guard peer.isAuthenticated else {
+                connectionManager.disconnect(peer: peer, reason: "closed by peer")
+                return
+            }
+            let name = peer.deviceName.isEmpty ? "The phone" : peer.deviceName
+            heldDeviceIds.insert(peer.deviceId)
+            streamManager.stopStreams(for: peer)
+            connectionManager.disconnect(peer: peer, reason: "closed by \(name)")
+            connectedPeers.removeAll { $0.id == peer.id }
+            if connectedPeers.isEmpty {
+                connectionState = .disconnected
+                clipboardManager.direction = .disabled
+            }
+            statusMessage = "\(name) disconnected"
+
+        case let .streamStop(streamId, _):
+            let type = streamManager.getStreamType(streamId: streamId)
+            streamManager.stopStream(streamId: streamId, notifyViewer: false)
+            if type == .camera {
+                CameraStreamWindowController.shared.close()
+                VirtualCameraWriter.shared.setLive(false)
+            } else if type != nil {
+                ScreenStreamWindowController.shared.close()
+            }
+
+        case let .webrtcSignal(streamId, streamType, signalType, sdp, candidate, sdpMid, sdpMLineIndex, options):
+            WebRtcSignalingManager.shared.handleIncomingSignal(streamId: streamId, streamType: streamType, signalType: signalType, sdp: sdp, candidate: candidate, sdpMid: sdpMid, sdpMLineIndex: sdpMLineIndex, options: options, connectionManager: connectionManager)
+
+        default:
+            transferManager.handleMessage(message, from: peer)
         }
     }
+}
 
 extension AppState: ClipboardManagerDelegate {
     func clipboardManager(_ manager: ClipboardManager, didReceiveText text: String) {
         DispatchQueue.main.async {
             self.lastSyncedClipboardSnippet = text
             self.statusMessage = "Synced from \(self.connectedDeviceName ?? "Android")"
-            print("Auto-synced clipboard from Android: \"\(text.prefix(35))...\"")
+            self.clipboardHistory = manager.history
+            print("Auto-synced clipboard from Android (\(text.count) chars)")
+
+            // Deliver notification banner so the user knows text is ready on MacBook
+            self.showClipboardNotification(text: text)
+
+            if self.isAutoTypeIncomingEnabled && KeystrokeTyper.isTrusted {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { KeystrokeTyper.type(text) }
+            } else if self.isAutoPasteAtCursorEnabled {
+                self.simulatePasteKeystroke()
+            }
         }
     }
 
@@ -1582,7 +2125,7 @@ extension AppState: ClipboardManagerDelegate {
             self.lastSyncedClipboardSnippet = text
             self.statusMessage = "Synced to \(self.connectedDeviceName ?? "Android")"
             self.clipboardHistory = manager.history
-            print("Auto-synced clipboard to Android: \"\(text.prefix(35))...\"")
+            print("Auto-synced clipboard to Android (\(text.count) chars)")
         }
     }
 
@@ -1611,6 +2154,56 @@ extension AppState: TransferManagerDelegate {
             self.activeTransfer = nil
             self.recentTransfers = manager.completedTransfers
             self.statusMessage = item.isOutgoing ? "Sent: \(item.name)" : "Received: \(item.name)"
+            self.showFileTransferNotification(item: item)
+        }
+    }
+
+    func showFileTransferNotification(item: TransferItem) {
+        let isOutgoing = item.isOutgoing
+        let title = isOutgoing ? "File Sent" : "File Received"
+        let peer = self.connectedDeviceName ?? "Connected Device"
+        let formattedSize = ByteCountFormatter.string(fromByteCount: item.size, countStyle: .file)
+        let body = isOutgoing ? "Successfully sent \(item.name) (\(formattedSize)) to \(peer)" : "Received \(item.name) (\(formattedSize)) • Saved to Downloads/DexoLink"
+
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.subtitle = item.name
+        content.body = body
+        content.sound = .default
+        content.categoryIdentifier = "FILE_TRANSFER_CATEGORY"
+
+        // Determine local file URL
+        let fileURL: URL? = {
+            if let local = item.localURL, FileManager.default.fileExists(atPath: local.path) {
+                return local
+            }
+            let downloadCandidate = self.transferManager.downloadDirectory.appendingPathComponent(item.name)
+            if FileManager.default.fileExists(atPath: downloadCandidate.path) {
+                return downloadCandidate
+            }
+            return nil
+        }()
+
+        if let fileURL = fileURL {
+            content.userInfo = ["filePath": fileURL.path]
+
+            // If it is an image, video, or audio file, attach UNNotificationAttachment
+            let ext = fileURL.pathExtension.lowercased()
+            let supportedMediaExtensions = ["jpg", "jpeg", "png", "webp", "gif", "heic", "tiff", "bmp", "mp4", "mov", "m4v", "mp3", "m4a", "wav"]
+            if supportedMediaExtensions.contains(ext) {
+                if let attachment = try? UNNotificationAttachment(identifier: "preview_\(item.id)", url: fileURL, options: nil) {
+                    content.attachments = [attachment]
+                }
+            }
+        }
+
+        let request = UNNotificationRequest(identifier: "dexolink_transfer_\(item.id)", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request) { error in
+            if let error = error {
+                print("[FileTransfer] Failed to display notification: \(error.localizedDescription)")
+            } else {
+                print("[FileTransfer] Delivered notification with preview for \(item.name)")
+            }
         }
     }
 
@@ -1620,5 +2213,25 @@ extension AppState: TransferManagerDelegate {
             self.recentTransfers = manager.completedTransfers
             self.statusMessage = "Transfer failed: \(error)"
         }
+    }
+}
+
+/// Lets files be dropped straight onto the menu bar icon.
+final class StatusItemDropTarget: NSObject, NSWindowDelegate, NSDraggingDestination {
+    var onEnter: (() -> Void)?
+    var onDrop: (([URL]) -> Void)?
+
+    func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        onEnter?()
+        return .copy
+    }
+
+    func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { .copy }
+
+    func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        guard !urls.isEmpty else { return false }
+        onDrop?(urls)
+        return true
     }
 }

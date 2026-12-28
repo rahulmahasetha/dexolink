@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>DexoLink Camera</string>
+    <key>CFBundleExecutable</key>
+    <string>com.dexolink.macos.camera</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.dexolink.macos.camera</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>DexoLink Camera</string>
+    <key>CFBundlePackageType</key>
+    <string>SYSX</string>
+    <key>CFBundleShortVersionString</key>
+    <string>5.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>510</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+    <key>CMIOExtension</key>
+    <dict>
+        <key>CMIOExtensionMachServiceName</key>
+        <string>$(TeamIdentifierPrefix)com.dexolink.macos.camera</string>
+    </dict>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 Rahul Mahaseth. MIT License.</string>
+</dict>
+</plist>

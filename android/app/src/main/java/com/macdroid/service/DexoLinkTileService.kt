@@ -127,11 +127,7 @@ class DexoLinkTileService : TileService(), ConnectionEventListener {
             tile.updateTile()
 
             MacDroidService.start(this)
-            val host = connectionManager.lastConnectedHost ?: ""
-            val port = if (connectionManager.lastConnectedPort > 0) connectionManager.lastConnectedPort else 52840
-            if (host.isNotBlank()) {
-                connectionManager.connect(host, port)
-            }
+            connectionManager.connectKnownDevices(userInitiated = true)
         }
     }
 

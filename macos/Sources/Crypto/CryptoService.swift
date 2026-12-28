@@ -9,12 +9,17 @@ public class CryptoService {
     private var privateKey: Curve25519.Signing.PrivateKey
     
     public init() {
-        if let storedKey = Self.loadKey(tag: keyTag) {
+        if let storedKey = Self.loadKey(tag: keyTag) ?? Self.loadKeyFile() {
             self.privateKey = storedKey
         } else {
             let newKey = Curve25519.Signing.PrivateKey()
             self.privateKey = newKey
             Self.saveKey(newKey, tag: keyTag)
+            // The Keychain can turn this kind of key down. Without a copy, this Mac would get a new
+            // device id at every launch and phones would no longer recognise it.
+            if Self.loadKey(tag: keyTag)?.rawRepresentation != newKey.rawRepresentation {
+                Self.saveKeyFile(newKey)
+            }
         }
     }
     
@@ -32,6 +37,30 @@ public class CryptoService {
         return publicKey.rawRepresentation.base64EncodedString()
     }
     
+    // MARK: - File fallback (readable by this user only, like the TLS identity)
+
+    private static var keyFile: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("DexoLink", isDirectory: true)
+            .appendingPathComponent("device.key")
+    }
+
+    private static func loadKeyFile() -> Curve25519.Signing.PrivateKey? {
+        guard let url = keyFile, let data = try? Data(contentsOf: url) else { return nil }
+        return try? Curve25519.Signing.PrivateKey(rawRepresentation: data)
+    }
+
+    private static func saveKeyFile(_ key: Curve25519.Signing.PrivateKey) {
+        guard let url = keyFile else { return }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try key.rawRepresentation.write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        } catch {
+            print("[Crypto] Could not save the device key: \(error.localizedDescription)")
+        }
+    }
+
     // MARK: - Keychain Operations
     
     private static func saveKey(_ key: Curve25519.Signing.PrivateKey, tag: String) {

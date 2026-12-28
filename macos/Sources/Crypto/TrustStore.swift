@@ -7,12 +7,14 @@ public struct TrustedDevice: Codable, Equatable {
     public let deviceName: String
     public let publicKeyBase64: String
     public let pairedAt: Date
+    public var certFingerprint: String?
 
-    public init(deviceId: String, deviceName: String, publicKeyBase64: String, pairedAt: Date) {
+    public init(deviceId: String, deviceName: String, publicKeyBase64: String, pairedAt: Date, certFingerprint: String? = nil) {
         self.deviceId = deviceId
         self.deviceName = deviceName
         self.publicKeyBase64 = publicKeyBase64
         self.pairedAt = pairedAt
+        self.certFingerprint = certFingerprint
     }
 }
 
@@ -39,10 +41,18 @@ public class TrustStore {
         }
     }
 
+    /// Last list read from or written to storage. Reading the Keychain is slow, and the list is
+    /// needed for every beacon and message.
+    private var cachedDevices: [TrustedDevice]?
+
     private func loadDevicesInternal() -> [TrustedDevice] {
+        if !isRunningInTests, let cached = cachedDevices {
+            return isMultiplePairedDevicesEnabled ? cached : (cached.first.map { [$0] } ?? [])
+        }
         // Bypass Keychain in headless/test environments to prevent SecurityServer GUI modal prompt blocking
         if !isRunningInTests, let data = loadFromKeychain(),
            let devices = try? JSONDecoder().decode([TrustedDevice].self, from: data) {
+            cachedDevices = devices
             return isMultiplePairedDevicesEnabled ? devices : (devices.first.map { [$0] } ?? [])
         }
         
@@ -51,6 +61,7 @@ public class TrustStore {
               let devices = try? JSONDecoder().decode([TrustedDevice].self, from: data) else {
             return []
         }
+        if !isRunningInTests { cachedDevices = devices }
         return isMultiplePairedDevicesEnabled ? devices : (devices.first.map { [$0] } ?? [])
     }
 
@@ -66,6 +77,8 @@ public class TrustStore {
         }
     }
 
+    /// For showing and finding devices only. Names and ids are public, so this must never decide whether
+    /// a connection is trusted; that is done with the certificate (`device(withFingerprint:)`).
     public func isPaired(deviceId: String, deviceName: String? = nil) -> Bool {
         return queue.sync {
             let devices = loadDevicesInternal()
@@ -108,7 +121,49 @@ public class TrustStore {
         }
     }
 
-    // Backwards-compatible facade methods
+    public func fingerprint(for deviceId: String) -> String? {
+        return queue.sync {
+            loadDevicesInternal().first(where: { $0.deviceId == deviceId })?.certFingerprint
+        }
+    }
+
+    public func updateFingerprint(deviceId: String, fingerprint: String) {
+        guard !deviceId.isEmpty, !fingerprint.isEmpty else { return }
+        queue.sync {
+            var devices = loadDevicesInternal()
+            guard let idx = devices.firstIndex(where: { $0.deviceId == deviceId }) else { return }
+            if devices[idx].certFingerprint == fingerprint { return }
+            devices[idx].certFingerprint = fingerprint
+            if let data = try? JSONEncoder().encode(devices) {
+                saveToKeychain(data: data)
+                UserDefaults.standard.set(data, forKey: defaultsKey)
+            }
+        }
+    }
+
+    public func device(withFingerprint fingerprint: String) -> TrustedDevice? {
+        guard !fingerprint.isEmpty else { return nil }
+        return queue.sync {
+            loadDevicesInternal().first(where: { $0.certFingerprint?.caseInsensitiveCompare(fingerprint) == .orderedSame })
+        }
+    }
+
+    /// Same device (same certificate) that now reports a different id: keep the pairing, update the id.
+    public func changeDeviceId(from oldId: String, to newId: String) {
+        guard oldId != newId, !newId.isEmpty else { return }
+        queue.sync {
+            let devices = loadDevicesInternal()
+            guard let old = devices.first(where: { $0.deviceId == oldId }) else { return }
+            let renamed = TrustedDevice(deviceId: newId, deviceName: old.deviceName, publicKeyBase64: old.publicKeyBase64,
+                                        pairedAt: old.pairedAt, certFingerprint: old.certFingerprint)
+            let updated = devices.filter { $0.deviceId != newId }.map { $0.deviceId == oldId ? renamed : $0 }
+            if let data = try? JSONEncoder().encode(updated) {
+                saveToKeychain(data: data)
+                UserDefaults.standard.set(data, forKey: defaultsKey)
+            }
+        }
+    }
+
     public func getTrustedDevices() -> [TrustedDevice] {
         return queue.sync {
             return loadDevicesInternal()
@@ -139,6 +194,7 @@ public class TrustStore {
     // MARK: - Keychain Operations
     
     private func saveToKeychain(data: Data) {
+        cachedDevices = try? JSONDecoder().decode([TrustedDevice].self, from: data)
         guard !isRunningInTests else { return }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -168,6 +224,7 @@ public class TrustStore {
     }
 
     private func deleteFromKeychain() {
+        cachedDevices = nil
         guard !isRunningInTests else { return }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,

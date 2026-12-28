@@ -1,7 +1,11 @@
 package com.macdroid.core
 
 import android.content.Context
+import com.macdroid.DexoBuildConfig
+import com.macdroid.Edition
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.util.Log
@@ -82,9 +86,9 @@ class UpdateManager(private val context: Context) {
     fun getCurrentVersion(): String {
         return try {
             val pInfo = context.packageManager.getPackageInfo(context.packageName, 0)
-            pInfo.versionName ?: "4.0.3"
+            pInfo.versionName ?: DexoBuildConfig.VERSION_NAME
         } catch (e: Exception) {
-            "4.0.3"
+            DexoBuildConfig.VERSION_NAME
         }
     }
 
@@ -121,31 +125,38 @@ class UpdateManager(private val context: Context) {
 
             var apkUrl = ""
             var apkSize = 0L
+            var apkSha256: String? = null
+            // The Full edition has its own file; installing the other one would drop features.
+            val wantFull = Edition.isFull(context)
 
             if (assets != null) {
                 for (i in 0 until assets.length()) {
                     val asset = assets.getJSONObject(i)
                     val name = asset.optString("name", "")
-                    if (name.endsWith(".apk", ignoreCase = true)) {
+                    if (name.endsWith(".apk", ignoreCase = true) && name.contains("-full", ignoreCase = true) == wantFull) {
                         val downloadUrl = asset.optString("browser_download_url", "")
                         val size = asset.optLong("size", 0L)
+                        val sha256 = asset.optString("digest", "").removePrefix("sha256:").takeIf { it.length == 64 }
                         if (name.contains(tagName, ignoreCase = true) || name.contains("v$tagName", ignoreCase = true)) {
                             apkUrl = downloadUrl
                             apkSize = size
+                            apkSha256 = sha256
                             break
                         } else if (name.equals("DexoLink-Android.apk", ignoreCase = true)) {
                             apkUrl = downloadUrl
                             apkSize = size
+                            apkSha256 = sha256
                         } else if (apkUrl.isBlank() && name.contains("DexoLink", ignoreCase = true)) {
                             apkUrl = downloadUrl
                             apkSize = size
+                            apkSha256 = sha256
                         }
                     }
                 }
             }
 
             if (apkUrl.isBlank()) {
-                apkUrl = "https://github.com/$GITHUB_REPO/releases/download/v$tagName/DexoLink-Android.apk"
+                apkUrl = "https://github.com/$GITHUB_REPO/releases/tag/v$tagName"
             }
 
             val updateAvailable = isNewerVersion(tagName, current)
@@ -156,7 +167,8 @@ class UpdateManager(private val context: Context) {
                 releaseTitle = releaseName,
                 releaseNotes = releaseNotes,
                 downloadUrl = apkUrl,
-                apkSize = apkSize
+                apkSize = apkSize,
+                expectedSha256 = apkSha256
             )
 
             val resultStatus = if (updateAvailable) {
@@ -174,7 +186,49 @@ class UpdateManager(private val context: Context) {
         }
     }
 
+    /** This app doesn't ask for the "install apps" permission (Play Protect blocks apps that do). */
+    private fun mayInstallApks(): Boolean = try {
+        context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_PERMISSIONS)
+            .requestedPermissions?.contains(android.Manifest.permission.REQUEST_INSTALL_PACKAGES) == true
+    } catch (e: Exception) {
+        false
+    }
+
+    private fun openInBrowser(info: UpdateInfo) {
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.downloadUrl)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            _status.value = UpdateStatus.Available(info)
+        } catch (e: Exception) {
+            _status.value = UpdateStatus.Error("No browser found to download the update")
+        }
+    }
+
+    /** The download must be the published file, for this app, signed with the same key. */
+    private fun verify(apk: File, sha256: String, info: UpdateInfo): String? {
+        if (info.apkSize > 0 && apk.length() != info.apkSize) return "The download is incomplete"
+        if (info.expectedSha256 != null && !info.expectedSha256.equals(sha256, ignoreCase = true)) return "The download doesn't match the published file"
+        val pm = context.packageManager
+        val downloaded = pm.getPackageArchiveInfo(apk.absolutePath, signingFlags()) ?: return "The download isn't a valid app"
+        if (downloaded.packageName != context.packageName) return "The download is a different app"
+        val expected = signers(pm.getPackageInfo(context.packageName, signingFlags()))
+        if (expected.isEmpty() || signers(downloaded).intersect(expected).isEmpty()) return "The download isn't signed by DexoLink"
+        return null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun signingFlags() = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else PackageManager.GET_SIGNATURES
+
+    @Suppress("DEPRECATION")
+    private fun signers(info: PackageInfo): Set<String> {
+        val signatures = if (Build.VERSION.SDK_INT >= 28) info.signingInfo?.signingCertificateHistory ?: info.signingInfo?.apkContentsSigners else info.signatures
+        return signatures?.map { it.toCharsString() }?.toSet() ?: emptySet()
+    }
+
     suspend fun downloadAndVerifyApk(info: UpdateInfo): File? = withContext(Dispatchers.IO) {
+        if (!mayInstallApks() || !info.downloadUrl.endsWith(".apk", ignoreCase = true)) {
+            openInBrowser(info)
+            return@withContext null
+        }
         val updatesDir = File(context.cacheDir, "updates")
         if (!updatesDir.exists()) updatesDir.mkdirs()
         val tempApk = File(updatesDir, "DexoLink-${info.latestVersion}.apk")
@@ -194,6 +248,7 @@ class UpdateManager(private val context: Context) {
             val buffer = ByteArray(64 * 1024)
             var bytesDownloaded = 0L
             var read: Int
+            var lastShown = -1
             val digest = MessageDigest.getInstance("SHA-256")
 
             while (inputStream.read(buffer).also { read = it } != -1) {
@@ -201,7 +256,11 @@ class UpdateManager(private val context: Context) {
                 digest.update(buffer, 0, read)
                 bytesDownloaded += read
                 val progress = if (totalBytes > 0) (bytesDownloaded.toFloat() / totalBytes) else 0.5f
-                _status.value = UpdateStatus.Downloading(progress, bytesDownloaded, totalBytes)
+                val percent = (progress * 100).toInt()
+                if (percent != lastShown) {
+                    lastShown = percent
+                    _status.value = UpdateStatus.Downloading(progress, bytesDownloaded, totalBytes)
+                }
             }
 
             outputStream.flush()
@@ -211,6 +270,12 @@ class UpdateManager(private val context: Context) {
             _status.value = UpdateStatus.Verifying(0.99f)
             val sha256 = digest.digest().joinToString("") { "%02x".format(it) }
             Log.d(TAG, "Downloaded APK SHA-256: $sha256 (${tempApk.length()} bytes)")
+
+            verify(tempApk, sha256, info)?.let { problem ->
+                tempApk.delete()
+                _status.value = UpdateStatus.Error(problem)
+                return@withContext null
+            }
 
             _status.value = UpdateStatus.ReadyToInstall(tempApk)
             tempApk

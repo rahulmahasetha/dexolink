@@ -10,7 +10,6 @@ import android.media.ImageReader
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
-import android.util.Base64
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.macdroid.MacDroidApplication
@@ -18,6 +17,7 @@ import com.macdroid.networking.StreamFrameMessage
 import com.macdroid.networking.StreamRequestMessage
 import com.macdroid.networking.StreamResponseMessage
 import com.macdroid.networking.StreamStopMessage
+import com.macdroid.service.MacDroidService
 import com.macdroid.storage.DexoLinkSettings
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,15 +27,16 @@ import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.*
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 class CameraStreamManager private constructor(private val context: Context) {
 
     companion object {
         private const val TAG = "CameraStreamManager"
-        private const val FRAME_WIDTH = 640
-        private const val FRAME_HEIGHT = 480
-        private const val TARGET_FPS = 15
+        private const val FRAME_WIDTH = 1280
+        private const val FRAME_HEIGHT = 720
+        private const val TARGET_FPS = 30
 
         @Volatile
         private var instance: CameraStreamManager? = null
@@ -50,7 +51,9 @@ class CameraStreamManager private constructor(private val context: Context) {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val isStreamingActive = AtomicBoolean(false)
     private val sequenceNumber = AtomicLong(0)
-    private var activeStreamId: String = ""
+    /** Goes up whenever the camera is released, so late callbacks from an old one can be told apart. */
+    private val captureGeneration = AtomicInteger(0)
+    @Volatile private var activeStreamId: String = ""
 
     private val _isStreaming = MutableStateFlow(false)
     val isStreaming: StateFlow<Boolean> = _isStreaming.asStateFlow()
@@ -87,17 +90,19 @@ class CameraStreamManager private constructor(private val context: Context) {
     private val webrtcCameraHelper by lazy { WebRtcCameraHelper(context) }
     private var currentCameraSensorOrientation: Int = 90
 
+    @Volatile private var viewingStreamId: String = ""
+
     fun isStreamOwned(streamId: String): Boolean {
         return activeStreamId.isNotEmpty() && activeStreamId == streamId
     }
 
-    // MARK: - Inbound Frame Dispatch (Receiving camera feed from Mac/PC)
+    fun isViewing(streamId: String): Boolean = viewingStreamId.isNotEmpty() && viewingStreamId == streamId
+
     fun handleIncomingStreamFrame(frame: StreamFrameMessage) {
-        if (ScreenStreamManager.getInstance(context).isStreamOwned(frame.streamId)) {
-            return
-        }
+        if (!isViewing(frame.streamId)) return
+        if (frame.format != "jpeg") return
         try {
-            val bytes = Base64.decode(frame.data, Base64.DEFAULT)
+            val bytes = frame.payload()
             val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
             if (bmp != null) {
                 _remoteCameraBitmap.value = bmp
@@ -123,7 +128,7 @@ class CameraStreamManager private constructor(private val context: Context) {
     }
 
     fun startViewingRemoteCamera(streamId: String, peerName: String) {
-        activeStreamId = streamId
+        viewingStreamId = streamId
         _remoteDeviceName.value = peerName
         _isViewingRemoteCamera.value = true
         _remoteCameraBitmap.value = null
@@ -133,6 +138,7 @@ class CameraStreamManager private constructor(private val context: Context) {
     }
 
     fun stopViewingRemoteCamera() {
+        viewingStreamId = ""
         _isViewingRemoteCamera.value = false
         _remoteCameraBitmap.value = null
         _remoteCameraFps.value = 0
@@ -236,11 +242,8 @@ class CameraStreamManager private constructor(private val context: Context) {
     }
 
     fun handleIncomingStreamStop(stop: StreamStopMessage) {
-        Log.d(TAG, "Received StreamStop for ${stop.streamId}: ${stop.reason}")
-        if (activeStreamId == stop.streamId || isStreamingActive.get() || _isViewingRemoteCamera.value) {
-            stopCameraStreaming()
-            stopViewingRemoteCamera()
-        }
+        if (activeStreamId == stop.streamId) stopCameraStreaming()
+        if (viewingStreamId == stop.streamId) stopViewingRemoteCamera()
     }
 
     fun switchCamera() {
@@ -281,6 +284,7 @@ class CameraStreamManager private constructor(private val context: Context) {
     fun startCameraStreaming(streamId: String = UUID.randomUUID().toString()) {
         if (isStreamingActive.get()) {
             Log.d(TAG, "Already streaming camera, reusing session for $streamId")
+            activeStreamId = streamId
             return
         }
 
@@ -290,6 +294,7 @@ class CameraStreamManager private constructor(private val context: Context) {
         _isStreaming.value = true
         lastFpsCalculationTime = System.currentTimeMillis()
         frameCounter = 0
+        MacDroidService.refreshForeground()
 
         val hasPermission = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         if (hasPermission) {
@@ -319,6 +324,7 @@ class CameraStreamManager private constructor(private val context: Context) {
 
         val streamId = activeStreamId
         activeStreamId = ""
+        MacDroidService.refreshForeground()
         Log.d(TAG, "Camera streaming stopped for $streamId")
     }
 
@@ -359,23 +365,29 @@ class CameraStreamManager private constructor(private val context: Context) {
                 if (!isStreamingActive.get()) return@setOnImageAvailableListener
                 try {
                     val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                    processCameraImage(image)
-                    image.close()
+                    image.use { processCameraImage(it) }
                 } catch (e: Exception) {
                     Log.w(TAG, "Error acquiring camera image: ${e.message}")
                 }
             }, backgroundHandler)
         }
 
+        val generation = captureGeneration.get()
         try {
             cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
+                    if (!isStreamingActive.get() || generation != captureGeneration.get()) {
+                        // Stopped (or lens switched) while the camera was still opening.
+                        camera.close()
+                        return
+                    }
                     cameraDevice = camera
                     createCaptureSession()
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
                     camera.close()
+                    if (generation != captureGeneration.get()) return
                     cameraDevice = null
                     if (isStreamingActive.get()) {
                         startSyntheticStreamLoop()
@@ -384,6 +396,7 @@ class CameraStreamManager private constructor(private val context: Context) {
 
                 override fun onError(camera: CameraDevice, error: Int) {
                     camera.close()
+                    if (generation != captureGeneration.get()) return
                     cameraDevice = null
                     Log.e(TAG, "Camera open error: $error, switching to live fallback")
                     if (isStreamingActive.get()) {
@@ -475,19 +488,16 @@ class CameraStreamManager private constructor(private val context: Context) {
     }
 
     private fun sendEncodedJpegFrame(jpegBytes: ByteArray, width: Int, height: Int) {
-        val base64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
-        val seq = sequenceNumber.incrementAndGet()
-
         val msg = StreamFrameMessage(
             streamId = activeStreamId,
-            sequence = seq,
+            sequence = sequenceNumber.incrementAndGet(),
             format = "jpeg",
             width = width,
             height = height,
-            data = base64
+            keyframe = true,
+            bytes = jpegBytes
         )
         MacDroidApplication.connectionManager.sendMessage(msg)
-
         updateFpsCounter()
     }
 
@@ -580,6 +590,7 @@ class CameraStreamManager private constructor(private val context: Context) {
     }
 
     private fun stopHardwareCameraCapture() {
+        captureGeneration.incrementAndGet()
         try {
             captureSession?.close()
         } catch (e: Exception) {}

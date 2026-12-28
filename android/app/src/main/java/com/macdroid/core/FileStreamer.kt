@@ -9,19 +9,31 @@ import java.security.MessageDigest
 
 class FileStreamer(private val context: Context) {
     companion object {
-        const val CHUNK_SIZE = 512 * 1024 // 512 KB high-throughput streaming
+        const val CHUNK_SIZE = 1024 * 1024
         const val MAX_FILE_SIZE = 10L * 1024 * 1024 * 1024 // 10 GB limit
 
         fun sanitizeFilename(name: String): String {
             // Prevent path traversal attacks
             var clean = File(name).name
             clean = clean.replace("..", "").replace("/", "").replace("\\", "")
-            // Allow safe alphanumeric, space, dot, underscore, dash
-            clean = clean.replace(Regex("[^a-zA-Z0-9._ -]"), "_")
+            // Keep names in any language; replace only what file systems reject, control
+            // characters and the invisible marks that can disguise a file's real extension.
+            clean = clean.replace(Regex("[\\p{Cntrl}<>:\"|?*\\u200E\\u200F\\u202A-\\u202E\\u2066-\\u2069]"), "_").trim()
+            clean = shorten(clean)
             if (clean.isBlank()) {
                 clean = "received_file_${System.currentTimeMillis()}"
             }
             return clean
+        }
+
+        /** File systems stop at 255 bytes; leave room for a " (2)" suffix and keep the extension. */
+        private fun shorten(name: String): String {
+            if (name.toByteArray(Charsets.UTF_8).size <= 200) return name
+            val ext = name.substringAfterLast('.', "").take(16).let { if (it.isEmpty() || it == name) "" else ".$it" }
+            var base = name.removeSuffix(ext)
+            while ((base + ext).toByteArray(Charsets.UTF_8).size > 200) base = base.dropLast(1)
+            if (base.isNotEmpty() && base.last().isHighSurrogate()) base = base.dropLast(1)
+            return base + ext
         }
 
         fun getSafeDestinationFile(baseDir: File, filename: String): File {
@@ -33,7 +45,7 @@ class FileStreamer(private val context: Context) {
 
             // Strictly enforce directory containment
             val canonicalBase = baseDir.canonicalPath
-            if (!destination.canonicalPath.startsWith(canonicalBase)) {
+            if (!destination.canonicalPath.startsWith(canonicalBase + File.separator)) {
                 throw SecurityException("Path traversal attempt detected in filename: $filename")
             }
 
@@ -45,7 +57,7 @@ class FileStreamer(private val context: Context) {
             while (destination.exists()) {
                 val candidateName = "$nameWithoutExt ($counter)$ext"
                 destination = File(baseDir, candidateName)
-                if (!destination.canonicalPath.startsWith(canonicalBase)) {
+                if (!destination.canonicalPath.startsWith(canonicalBase + File.separator)) {
                     throw SecurityException("Path traversal attempt detected in renamed file")
                 }
                 counter++
@@ -106,6 +118,20 @@ class FileStreamer(private val context: Context) {
         }
 
         return Pair(size, mimeType)
+    }
+
+    /** Reads through a file whose size isn't known, stopping once [limit] is passed. */
+    fun countBytes(uri: Uri, limit: Long): Long {
+        var total = 0L
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            val buffer = ByteArray(256 * 1024)
+            while (total <= limit) {
+                val read = stream.read(buffer)
+                if (read < 0) break
+                total += read
+            }
+        }
+        return total
     }
 
     fun computeSHA256(uri: Uri): String {

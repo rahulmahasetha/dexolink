@@ -23,11 +23,17 @@ build/
 local.properties
 *.keystore
 *.jks
-!android/app/dexolink-original.keystore
-!android/app/dexolink-release.jks
+keystore.properties
+**/keystore.properties
+*lineage*
 *.key
 *.pem
 *.p12
+*.p8
+*.mobileprovision
+.env
+.env.*
+!.env.example
 
 # Swift PM & macOS Build Artifacts
 .build/

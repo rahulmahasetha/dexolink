@@ -17,9 +17,12 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.macdroid.MacDroidApplication
@@ -43,6 +46,46 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
         private const val CHANNEL_NAME = "DexoLink Service"
         private const val CHANNEL_PASTE_ASSIST_ID = "dexolink_clipboard_assist"
         private const val CHANNEL_PASTE_ASSIST_NAME = "DexoLink Paste Assistant"
+        const val CHANNEL_DEVICE_NOTIFICATIONS_ID = "dexolink_device_notifications"
+        const val CHANNEL_DEVICE_NOTIFICATIONS_NAME = "Paired Device Notifications"
+
+        fun showDeviceNotification(context: Context, message: com.macdroid.networking.DeviceNotificationMessage) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    CHANNEL_DEVICE_NOTIFICATIONS_ID,
+                    CHANNEL_DEVICE_NOTIFICATIONS_NAME,
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Real-time notifications forwarded from paired MacBook"
+                    setShowBadge(true)
+                    enableVibration(true)
+                }
+                nm.createNotificationChannel(channel)
+            }
+
+            val openAppIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val pendingIntent = PendingIntent.getActivity(
+                context,
+                message.id.hashCode(),
+                openAppIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val titleText = if (message.appName.isNotEmpty()) "${message.appName}: ${message.title}" else message.title
+            val notification = NotificationCompat.Builder(context, CHANNEL_DEVICE_NOTIFICATIONS_ID)
+                .setContentTitle(titleText)
+                .setContentText(message.text)
+                .setSmallIcon(R.drawable.ic_qs_dexolink)
+                .setContentIntent(pendingIntent)
+                .setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .build()
+
+            nm.notify(message.id.hashCode(), notification)
+        }
 
         const val ACTION_START = "com.macdroid.action.START"
         const val ACTION_STOP = "com.macdroid.action.STOP"
@@ -160,6 +203,11 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
             }
         }
 
+        /** Updates the ongoing notification and service type after camera sharing starts or stops. */
+        fun refreshForeground() {
+            instance?.updateForegroundNotification()
+        }
+
         val connectionManager: ConnectionManager
             get() = MacDroidApplication.connectionManager
 
@@ -173,6 +221,12 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
     private var connectivityManager: ConnectivityManager? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var lastProgressNotificationTime = 0L
+    private var transferIcon: android.graphics.Bitmap? = null
+    private var transferIconFor = ""
+    private var transferIconName = ""
+    private var wasAuthenticated = false
+    private var networkCallbackRegisteredAt = 0L
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
         onPrimaryClipChanged()
@@ -182,17 +236,23 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
-                    Log.d(TAG, "Screen OFF -> Maintaining locks and persistent background connection")
-                    acquireLocks()
-                }
-                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
-                    Log.d(TAG, "Screen ON / Unlocked -> Checking pending clipboard queue")
-                    if (connectionManager.isConnected() && connectionManager.clipboardManager.hasPendingClips()) {
-                        val pending = connectionManager.clipboardManager.getPendingQueue()
-                        for (clip in pending) {
-                            connectionManager.sendClipboard(clip, force = false)
-                        }
+                    if (connectionManager.hasAuthenticatedPeer()) {
+                        acquireLocks()
+                    } else {
+                        // Nothing connected: let the phone sleep.
+                        releaseLocks()
+                        discoveryService.pauseWhileIdle()
                     }
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    if (!connectionManager.hasAuthenticatedPeer()) {
+                        discoveryService.resumeAfterDisconnect()
+                        connectionManager.triggerAutoReconnect()
+                    }
+                }
+                Intent.ACTION_USER_PRESENT -> {
+                    Log.d(TAG, "Unlocked -> Checking pending clipboard queue")
+                    connectionManager.flushPendingClipboard()
                     DexoLinkAccessibilityService.instance?.syncClipboardSafely()
                 }
             }
@@ -215,21 +275,7 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
         discoveryService.addListener(this@MacDroidService)
         connectionManager.transferManager.addListener(this@MacDroidService)
 
-        // Start socket server for incoming Mac connections & advertise
-        try {
-            var port = connectionManager.startServer(52840)
-            if (port <= 0) {
-                port = connectionManager.startServer(0)
-            }
-            if (port > 0) {
-                discoveryService.startAdvertising(port)
-            }
-            if (com.macdroid.storage.DexoLinkSettings.getInstance(this).autoDeviceDiscovery.value) {
-                discoveryService.startBrowsing()
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error starting server or discovery: ${e.message}", e)
-        }
+        startNetworking()
 
         // Register clipboard listener (sync runs quietly without toasts)
         try {
@@ -254,14 +300,43 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
             Log.w(TAG, "Failed to register screenStateReceiver: ${e.message}")
         }
 
-        acquireLocks()
+        if (connectionManager.hasAuthenticatedPeer()) acquireLocks()
+        connectionManager.connectKnownDevices()
+        startListenerWatchdog()
+    }
 
-        // Auto-reconnect to last known Mac if available
-        val lastHost = connectionManager.lastConnectedHost
-        val lastPort = connectionManager.lastConnectedPort
-        if (!lastHost.isNullOrBlank() && lastPort > 0) {
-            connectionManager.connect(lastHost, lastPort)
+    /** Starts the server for incoming Mac connections and advertises it. Safe to call again. */
+    private fun startNetworking() {
+        try {
+            var port = connectionManager.startServer(52840)
+            if (port <= 0) {
+                port = connectionManager.startServer(0)
+            }
+            if (port > 0) {
+                discoveryService.startAdvertising(port)
+            }
+            if (com.macdroid.storage.DexoLinkSettings.getInstance(this).autoDeviceDiscovery.value) {
+                discoveryService.startBrowsing()
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error starting server or discovery: ${e.message}", e)
         }
+    }
+
+    private val listenerWatchdog = object : Runnable {
+        override fun run() {
+            DexoLinkNotificationListenerService.ensureAlive(this@MacDroidService)
+            val connected = connectionManager.hasAuthenticatedPeer()
+            if (connected) {
+                DexoLinkNotificationListenerService.flushPending(connectionManager)
+            }
+            mainHandler.postDelayed(this, if (connected) 60_000L else 300_000L)
+        }
+    }
+
+    private fun startListenerWatchdog() {
+        mainHandler.removeCallbacks(listenerWatchdog)
+        mainHandler.postDelayed(listenerWatchdog, 5_000L)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -269,24 +344,7 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
         Log.d(TAG, "onStartCommand action: $action")
 
         // Start foreground immediately with one stable active notification
-        try {
-            val notification = buildActiveNotification()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                var type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-                } else {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && isMediaProjectionActive) {
-                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                }
-                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Could not start foreground: ${e.message}", e)
-        }
+        updateForegroundNotification()
 
         when (action) {
             ACTION_ENABLE_MEDIA_PROJECTION -> {
@@ -302,6 +360,7 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
             }
             ACTION_STOP, ACTION_DISCONNECT -> {
                 connectionManager.disconnect(disableAutoReconnect = true)
+                connectionManager.stopServer()
                 discoveryService.stopAll()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 notificationManager?.cancel(NOTIFICATION_ID)
@@ -346,6 +405,7 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
             }
 
             ACTION_START -> {
+                startNetworking()
                 syncTransferNotification()
             }
         }
@@ -361,6 +421,7 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
         notificationManager?.cancel(NOTIFICATION_ID)
         notificationManager?.cancelAll()
 
+        mainHandler.removeCallbacks(listenerWatchdog)
         unregisterNetworkMonitoring()
         try {
             unregisterReceiver(screenStateReceiver)
@@ -387,16 +448,20 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
     override fun onDeviceFound(device: DiscoveredDevice) {
         val trustStore = TrustStore.getInstance(this)
         val devId = device.deviceId ?: ""
-        val isMyPairedDevice = trustStore.isPairedWith(devId, device.name)
-
-        if (isMyPairedDevice && !connectionManager.isConnected() && connectionManager.state !is ConnectionState.Connecting) {
-            if (connectionManager.autoReconnect && !connectionManager.userExplicitlyDisconnected) {
-                Log.d(TAG, "Discovered paired device '${device.name}', auto-reconnecting...")
-                connectionManager.connect(device.host, device.port)
-            }
-        } else if (connectionManager.isConnected() && isMyPairedDevice) {
+        val trusted = trustStore.getTrustedDevices().firstOrNull {
+            devId.isNotBlank() && it.deviceId == devId
+        } ?: trustStore.getTrustedDevices().firstOrNull {
+            it.deviceName.trim().equals(device.name.trim(), ignoreCase = true)
+        } ?: return
+        // A matching name alone isn't enough to overwrite the saved address.
+        if (trusted.deviceId == devId) connectionManager.rememberTarget(trusted.deviceId, device.host, device.port)
+        if (connectionManager.isAuthenticatedWith(trusted.deviceId)) {
             connectionManager.updateTargetIfChanged(device.host, device.port)
+            return
         }
+        val multi = com.macdroid.storage.DexoLinkSettings.getInstance(this).multiPairedDevices.value
+        if (!multi && connectionManager.isConnected()) return
+        connectionManager.connectAutomatically(trusted.deviceId, device.host, device.port)
     }
 
     override fun onDeviceLost(name: String) {}
@@ -410,59 +475,53 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
             connectionManager.clipboardManager.syncMode == com.macdroid.core.ClipboardSyncMode.MAC_TO_ANDROID) {
             return
         }
-        var currentText = connectionManager.clipboardManager.getCurrentClipText()
-        if (currentText.isNullOrBlank()) {
-            currentText = DexoLinkAccessibilityService.instance?.readClipboardText()
-        }
-        if (!currentText.isNullOrBlank()) {
-            if (connectionManager.clipboardManager.canSend(currentText)) {
-                if (connectionManager.isConnected()) {
-                    Log.d(TAG, "Local clipboard changed, auto-syncing to Mac (${currentText.take(30)}...)")
-                    connectionManager.sendClipboard(currentText, force = false)
-                } else {
-                    Log.d(TAG, "Local clipboard changed while disconnected, queueing for Mac (${currentText.take(30)}...)")
-                    connectionManager.clipboardManager.queueOutgoing(currentText)
-                    connectionManager.triggerAutoReconnect()
-                    syncTransferNotification()
-                }
-            }
-        } else {
-            // Android 10+ background restriction: background service cannot read primaryClip directly.
-            // If DexoLink Accessibility Service is not running, prompt user to 1-tap sync or enable
-            if (!DexoLinkAccessibilityService.isServiceRunning) {
-                Log.d(TAG, "Background clip change event detected (Accessibility Service not enabled)")
-                promptBackgroundClipboardSync()
-            }
-        }
-    }
 
-    private fun promptBackgroundClipboardSync() {
-        if (!connectionManager.trustStore.hasPairedDevice() && !connectionManager.isConnected()) return
-        val peer = connectionManager.currentPeerName ?: connectionManager.trustStore.getPairedDevice()?.deviceName ?: "Mac"
-        val syncClipIntent = Intent(this, com.macdroid.ui.ClipboardSyncActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        // Echo loop prevention: if DexoLink just set this clipboard from Mac, skip
+        if (connectionManager.clipboardManager.isApplyingRemoteClip) {
+            Log.d(TAG, "Skipping onPrimaryClipChanged: clip was written by DexoLink from Mac")
+            connectionManager.clipboardManager.isApplyingRemoteClip = false
+            return
         }
-        val syncClipPendingIntent = PendingIntent.getActivity(
-            this,
-            101,
-            syncClipIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("DexoLink Clipboard")
-            .setContentText("New copied text detected • Tap to sync to $peer")
-            .setSmallIcon(R.drawable.ic_qs_dexolink)
-            .setContentIntent(syncClipPendingIntent)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .addAction(android.R.drawable.ic_menu_send, "Sync to $peer", syncClipPendingIntent)
-            .build()
-        try {
-            notificationManager?.notify(NOTIFICATION_ID, notification)
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to update notification: ${e.message}")
+
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val clip = clipboard?.primaryClip ?: DexoLinkAccessibilityService.instance?.readCurrentClip()
+
+        if (clip != null && clip.itemCount > 0) {
+            val item = clip.getItemAt(0)
+            val description = clip.description
+            val isImage = description.hasMimeType("image/*") ||
+                    (item.uri != null && (contentResolver.getType(item.uri)?.startsWith("image/") == true))
+
+            if (isImage && item.uri != null) {
+                val mimeType = if (description.hasMimeType("image/*")) description.getMimeType(0) else (contentResolver.getType(item.uri) ?: "image/png")
+                Log.d(TAG, "Local image clipboard changed, syncing to Mac")
+                connectionManager.sendClipboardImageAsync(item.uri, mimeType)
+                return
+            }
+
+            val currentText = item.text?.toString() ?: item.coerceToText(this)?.toString()
+            if (!currentText.isNullOrBlank()) {
+                if (connectionManager.clipboardManager.canSendText(currentText)) {
+                    Log.d(TAG, "Local clipboard changed, syncing to Mac (${currentText.length} chars)")
+                    val sent = connectionManager.sendClipboard(currentText, force = true)
+                    syncTransferNotification()
+                    if (sent) {
+                        mainHandler.post {
+                            try {
+                                val peer = connectionManager.currentPeerName ?: connectionManager.trustStore.getPairedDevice()?.deviceName ?: "Mac"
+                                val preview = connectionManager.clipboardManager.previewOf(currentText)
+                                Toast.makeText(applicationContext, "Synced to $peer: \"$preview\"", Toast.LENGTH_SHORT).show()
+                            } catch (e: Exception) {
+                                // Ignore
+                            }
+                        }
+                    }
+                }
+                return
+            }
         }
+
+        DexoLinkAccessibilityService.instance?.syncClipboardSafely()
     }
 
     // --- ConnectionEventListener ---
@@ -473,35 +532,40 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
 
         when (state) {
             is ConnectionState.Authenticated -> {
+                wasAuthenticated = true
                 acquireLocks()
-                discoveryService.pauseForActiveConnection()
+                if (!com.macdroid.storage.DexoLinkSettings.getInstance(this).multiPairedDevices.value) {
+                    discoveryService.pauseForActiveConnection()
+                }
                 syncTransferNotification()
                 connectionManager.flushPendingClipboard()
+                DexoLinkNotificationListenerService.ensureAlive(this)
                 NotificationHelper.showConnectedNotification(this, state.peerName)
             }
-            is ConnectionState.Connected -> {
-                acquireLocks()
-                discoveryService.pauseForActiveConnection()
-                syncTransferNotification()
-                connectionManager.flushPendingClipboard()
-                NotificationHelper.showConnectedNotification(this, state.peerName)
-            }
+            // Connected but not paired or verified yet: could be anyone on the network.
+            is ConnectionState.Connected -> syncTransferNotification()
             is ConnectionState.Disconnected, is ConnectionState.Failed -> {
                 releaseLocks()
                 discoveryService.resumeAfterDisconnect()
                 syncTransferNotification()
-                val peerName = connectionManager.currentPeerName ?: connectionManager.trustStore.getPairedDevice()?.deviceName
-                NotificationHelper.showDisconnectedNotification(this, peerName)
+                if (wasAuthenticated) {
+                    wasAuthenticated = false
+                    val peerName = connectionManager.currentPeerName ?: connectionManager.trustStore.getPairedDevice()?.deviceName
+                    NotificationHelper.showDisconnectedNotification(this, peerName)
+                }
             }
             is ConnectionState.Pairing -> {
-                notificationManager?.notify(NOTIFICATION_ID, buildPairingNotification(state))
+                val notifsEnabled = com.macdroid.storage.DexoLinkSettings.getInstance(this).notificationsEnabled.value
+                if (notifsEnabled) {
+                    notificationManager?.notify(NOTIFICATION_ID, buildPairingNotification(state))
+                }
             }
             else -> {}
         }
     }
 
     override fun onMessageReceived(message: ProtocolMessage) {
-        // Clipboard synchronization runs completely silent as required
+        // Handled via ConnectionEventListener
     }
 
     override fun onLog(log: String) {}
@@ -509,10 +573,11 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
     // --- TransferEventListener ---
 
     override fun onTransferUpdated(item: TransferItem) {
+        val notifsEnabled = com.macdroid.storage.DexoLinkSettings.getInstance(this).notificationsEnabled.value
         if (item.state == TransferStatus.TRANSFERRING || item.state == TransferStatus.VERIFYING) {
             val now = System.currentTimeMillis()
             // Throttle notification updates to at most ~3/sec for minimal CPU & battery usage
-            if (now - lastProgressNotificationTime >= 300L || item.progress >= 1.0f) {
+            if (notifsEnabled && (now - lastProgressNotificationTime >= 300L || item.progress >= 1.0f)) {
                 lastProgressNotificationTime = now
                 notificationManager?.notify(NOTIFICATION_ID, buildTransferNotification(item))
             }
@@ -523,7 +588,11 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
 
     override fun onTransferCompleted(item: TransferItem) {
         syncTransferNotification()
-        NotificationHelper.playTransferSuccessSound(this)
+        val notifsEnabled = com.macdroid.storage.DexoLinkSettings.getInstance(this).notificationsEnabled.value
+        if (notifsEnabled) {
+            NotificationHelper.playTransferSuccessSound(this)
+            NotificationHelper.showTransferCompletedNotification(this, item)
+        }
     }
 
     override fun onTransferFailed(item: TransferItem, error: String) {
@@ -536,10 +605,11 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
 
     private fun syncTransferNotification() {
         if (!isRunning()) return
+        val notifsEnabled = com.macdroid.storage.DexoLinkSettings.getInstance(this).notificationsEnabled.value
         val activeTransfer = connectionManager.transferManager.activeTransfers.values.firstOrNull {
             it.state == TransferStatus.TRANSFERRING || it.state == TransferStatus.VERIFYING
         }
-        if (activeTransfer != null) {
+        if (activeTransfer != null && notifsEnabled) {
             notificationManager?.notify(NOTIFICATION_ID, buildTransferNotification(activeTransfer))
         } else {
             // Revert to stable "DexoLink is active" notification (no progress bar, quiet)
@@ -558,11 +628,17 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
 
             networkCallback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    discoveryService.restartBrowsing()
+                    // The first call only reports the Wi-Fi we already had when the service started.
+                    if (System.currentTimeMillis() - networkCallbackRegisteredAt < 3000L) return
+                    if (com.macdroid.storage.DexoLinkSettings.getInstance(this@MacDroidService).autoDeviceDiscovery.value) {
+                        discoveryService.restartBrowsing()
+                    }
+                    connectionManager.onNetworkAvailable()
                 }
 
                 override fun onLost(network: Network) {}
             }
+            networkCallbackRegisteredAt = System.currentTimeMillis()
             connectivityManager?.registerNetworkCallback(request, networkCallback!!)
         } catch (e: Exception) {
             Log.w(TAG, "Could not register network callback: ${e.message}")
@@ -641,7 +717,7 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
     override fun onTaskRemoved(rootIntent: Intent?) {
         super.onTaskRemoved(rootIntent)
         Log.d(TAG, "onTaskRemoved: App task swiped away from Recents, ensuring background sync remains active")
-        acquireLocks()
+        if (connectionManager.hasAuthenticatedPeer()) acquireLocks()
         updateForegroundNotification()
     }
 
@@ -676,24 +752,42 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
     }
 
     fun updateForegroundNotification() {
-        try {
-            val notification = buildActiveNotification()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                var type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-                } else {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && isMediaProjectionActive) {
-                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                }
-                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
-            }
+        val notification = try {
+            buildActiveNotification()
         } catch (e: Exception) {
-            Log.e(TAG, "Could not update foreground service: ${e.message}", e)
+            Log.e(TAG, "Could not build notification: ${e.message}", e)
+            return
         }
+        try {
+            enterForeground(notification, includeCamera = isCameraStreaming())
+        } catch (e: Exception) {
+            Log.w(TAG, "Foreground start failed, retrying without camera type: ${e.message}")
+            try {
+                enterForeground(notification, includeCamera = false)
+            } catch (inner: Exception) {
+                Log.e(TAG, "Could not update foreground service: ${inner.message}", inner)
+            }
+        }
+    }
+
+    private fun isCameraStreaming() = com.macdroid.streaming.CameraStreamManager.getInstance(this).isStreaming.value
+
+    private fun enterForeground(notification: Notification, includeCamera: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification)
+            return
+        }
+        var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        }
+        // Android 10 and later refuse screen capture unless the service has this type.
+        if (isMediaProjectionActive) type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        // Android 11 and later cut off the camera in the background without this one.
+        if (includeCamera && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        }
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
     }
 
     private fun buildActiveNotification(): Notification {
@@ -707,10 +801,14 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val isCameraActive = com.macdroid.storage.DexoLinkSettings.getInstance(this).cameraSharing.value
+        val isCameraActive = isCameraStreaming()
         val hasPending = connectionManager.clipboardManager.hasPendingClips()
-        val isConnected = connectionManager.isConnected()
-        val peer = connectionManager.currentPeerName ?: connectionManager.trustStore.getPairedDevice()?.deviceName ?: "Mac"
+        val isConnected = connectionManager.hasAuthenticatedPeer()
+        val peers = connectionManager.connectedPeers().filter { it.authenticated }
+        val peer = when {
+            peers.size > 1 -> "${peers.size} devices"
+            else -> connectionManager.currentPeerName ?: connectionManager.trustStore.getPairedDevice()?.deviceName ?: "Mac"
+        }
 
         val statusText = when {
             isMediaProjectionActive -> "Active Screen Sharing • DexoLink"
@@ -831,7 +929,16 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
         val etaText = formatEta(item.etaSeconds)
         val contentText = "$sizeText ($percent%) • $speedText • ETA: $etaText"
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        // Progress updates several times a second; make the picture once per file, not per update.
+        if (item.id != transferIconFor || item.name != transferIconName) {
+            transferIconFor = item.id
+            transferIconName = item.name
+            // An incoming file is still incomplete, so it has no preview yet.
+            transferIcon = (if (item.isOutgoing) NotificationHelper.getTransferThumbnail(this, item, 144) else null)
+                ?: NotificationHelper.getFallbackIconBitmap(this, item.name, 144)
+        }
+
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(title)
             .setContentText(contentText)
             .setSmallIcon(R.drawable.ic_qs_dexolink)
@@ -842,7 +949,10 @@ class MacDroidService : Service(), ConnectionEventListener, DiscoveryListener, T
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel", cancelPendingIntent)
-            .build()
+
+        transferIcon?.let { builder.setLargeIcon(it) }
+
+        return builder.build()
     }
 
     private fun formatSize(bytes: Long): String {

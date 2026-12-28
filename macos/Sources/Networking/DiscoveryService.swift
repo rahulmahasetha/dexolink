@@ -69,7 +69,23 @@ public class DiscoveryService {
     private let cacheKey = "com.dexolink.discovered_devices_cache"
     
     public weak var delegate: DiscoveryServiceDelegate?
-    public private(set) var discoveredDevices: [DiscoveredDevice] = []
+    /// Changed on `queue` and read by the UI, so every access goes through a lock.
+    public private(set) var discoveredDevices: [DiscoveredDevice] {
+        get { devicesLock.lock(); defer { devicesLock.unlock() }; return deviceList }
+        set { devicesLock.lock(); defer { devicesLock.unlock() }; deviceList = newValue }
+    }
+    private let devicesLock = NSLock()
+    private var deviceList: [DiscoveredDevice] = []
+    private static let maxDevices = 64
+    private var lastPersistedSummary = ""
+    private var lastPersistedAt = Date.distantPast
+
+    /// Ports come from the network and from saved data. Converting one that is out of range would crash the app.
+    static func validPort(_ value: Int?) -> NWEndpoint.Port? {
+        guard let value = value, value > 0, let raw = UInt16(exactly: value) else { return nil }
+        return NWEndpoint.Port(rawValue: raw)
+    }
+
     public private(set) var isBrowsing: Bool = false
     public private(set) var listeningPort: UInt16 = 52840
     
@@ -87,10 +103,10 @@ public class DiscoveryService {
 
     private func handleUDPBeacon(deviceId: String, deviceName: String, deviceType: String, host: String, port: Int) {
         queue.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, let endpointPort = Self.validPort(port) else { return }
 
             let isPaired = TrustStore.shared.isPaired(deviceId: deviceId, deviceName: deviceName)
-            let endpoint = NWEndpoint.hostPort(host: .init(host), port: .init(integerLiteral: UInt16(port)))
+            let endpoint = NWEndpoint.hostPort(host: .init(host), port: endpointPort)
 
             if let index = self.discoveredDevices.firstIndex(where: {
                 $0.id == deviceId ||
@@ -108,6 +124,7 @@ public class DiscoveryService {
                 existing.deviceType = deviceType
                 self.discoveredDevices[index] = existing
             } else {
+                guard self.discoveredDevices.count < Self.maxDevices else { return }
                 let newDevice = DiscoveredDevice(
                     id: deviceId,
                     name: deviceName,
@@ -245,7 +262,7 @@ public class DiscoveryService {
                     if let ip = record.dictionary["ip"], !ip.isEmpty {
                         host = ip
                     }
-                    if let pStr = record.dictionary["port"], let p = Int(pStr), p > 0 {
+                    if let pStr = record.dictionary["port"], let p = Int(pStr), Self.validPort(p) != nil {
                         port = p
                     }
                 }
@@ -284,7 +301,7 @@ public class DiscoveryService {
                     if let h = host { existing.host = h }
                     if let p = port { existing.port = p }
                     self.discoveredDevices[index] = existing
-                } else {
+                } else if self.discoveredDevices.count < Self.maxDevices {
                     let newDevice = DiscoveredDevice(
                         id: deviceId,
                         name: deviceName,
@@ -338,8 +355,8 @@ public class DiscoveryService {
         for c in cached {
             let isPaired = TrustStore.shared.isPaired(deviceId: c.id, deviceName: c.name)
             let endpoint: NWEndpoint?
-            if let host = c.host, let port = c.port {
-                endpoint = .hostPort(host: .init(host), port: .init(integerLiteral: UInt16(port)))
+            if let host = c.host, let port = Self.validPort(c.port) {
+                endpoint = .hostPort(host: .init(host), port: port)
             } else if let sName = c.serviceName {
                 endpoint = .service(name: sName, type: serviceType, domain: serviceDomain, interface: nil)
             } else {
@@ -355,7 +372,7 @@ public class DiscoveryService {
                 isOnline: false,
                 lastSeen: c.lastSeen,
                 host: c.host,
-                port: c.port,
+                port: Self.validPort(c.port) == nil ? nil : c.port,
                 deviceType: c.deviceType
             )
             if !discoveredDevices.contains(where: {
@@ -370,6 +387,11 @@ public class DiscoveryService {
     }
     
     private func persistCachedDevices() {
+        // Beacons arrive every few seconds; write to disk only when something other than the time changed.
+        let summary = discoveredDevices.map { "\($0.id)|\($0.name)|\($0.host ?? "")|\($0.port ?? 0)|\($0.serviceName ?? "")|\($0.deviceType)" }.joined(separator: "\n")
+        if summary == lastPersistedSummary && Date().timeIntervalSince(lastPersistedAt) < 60 { return }
+        lastPersistedSummary = summary
+        lastPersistedAt = Date()
         let cached = discoveredDevices.map { dev -> CachedDiscoveredDevice in
             var sName: String? = nil
             var h: String? = dev.host
@@ -520,14 +542,17 @@ public class DiscoveryService {
     
     public func startAdvertising(port: NWEndpoint.Port = 52840) {
         do {
-            let tcpOptions = NWProtocolTCP.Options()
-            tcpOptions.enableKeepalive = true
-            tcpOptions.keepaliveIdle = 15
-            tcpOptions.noDelay = true
-            let parameters = NWParameters(tls: nil, tcp: tcpOptions)
-            parameters.includePeerToPeer = true
+            let parameters: NWParameters
+            do {
+                parameters = try TlsIdentity.shared.parameters(server: true)
+            } catch {
+                print("[TLS] Listener not started: no TLS identity (\(error))")
+                return
+            }
             
-            listener = try NWListener(using: parameters, on: port)
+            listener?.cancel()
+            let newListener = try NWListener(using: parameters, on: port)
+            listener = newListener
             var txtDict: [String: String] = [
                 "deviceId": CryptoService.shared.deviceId,
                 "deviceName": Host.current().localizedName ?? "MacBook"
@@ -541,7 +566,16 @@ public class DiscoveryService {
             let txtRecord = NWTXTRecord(txtDict)
             listener?.service = NWListener.Service(type: serviceType, domain: serviceDomain, txtRecord: txtRecord)
             
-            listener?.stateUpdateHandler = { [weak self] state in
+            newListener.stateUpdateHandler = { [weak self, weak newListener] state in
+                if case .failed(let error) = state {
+                    // A port that is taken shows up here, not as an error from the initialiser.
+                    guard let self = self, let failed = newListener, self.listener === failed else { return }
+                    print("Listener failed on port \(port): \(error)")
+                    failed.cancel()
+                    self.listener = nil
+                    if port != .any { self.startAdvertising(port: .any) }
+                    return
+                }
                 if case .ready = state, let rawPort = self?.listener?.port?.rawValue {
                     self?.listeningPort = rawPort
                     print("MacDroid listening on port \(rawPort)")
@@ -577,6 +611,8 @@ public class DiscoveryService {
 
         for ptr in sequence(first: firstAddr, next: { $0.pointee.ifa_next }) {
             let interface = ptr.pointee
+            // Some interfaces (tunnels, for example) have no address at all.
+            guard interface.ifa_addr != nil else { continue }
             let addrFamily = interface.ifa_addr.pointee.sa_family
             if addrFamily == UInt8(AF_INET) {
                 let flags = Int32(interface.ifa_flags)

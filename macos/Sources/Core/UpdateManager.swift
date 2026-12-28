@@ -54,7 +54,7 @@ public final class MacUpdateManager: ObservableObject {
     @Published public var status: MacUpdateStatus = .idle
 
     public var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "4.0.3"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.1.0"
     }
 
     public var isUpdateAvailable: Bool {
@@ -100,10 +100,15 @@ public final class MacUpdateManager: ObservableObject {
         request.setValue("application/vnd.github.v3+json", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 15
 
-        let (data, _) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await URLSession.shared.data(for: request)
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
 
         let tagName = (json["tag_name"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+        // Without this check an error page counted as "you're up to date".
+        guard (response as? HTTPURLResponse)?.statusCode == 200, !tagName.isEmpty else {
+            throw NSError(domain: "DexoLink", code: (response as? HTTPURLResponse)?.statusCode ?? 0,
+                          userInfo: [NSLocalizedDescriptionKey: "Couldn't check for updates. Try again later."])
+        }
         let latestVersion = tagName.hasPrefix("v") ? String(tagName.dropFirst()) : tagName
         let releaseTitle = json["name"] as? String ?? "DexoLink \(latestVersion)"
         let releaseNotes = json["body"] as? String ?? ""

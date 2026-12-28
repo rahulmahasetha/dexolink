@@ -92,10 +92,10 @@ object DexoIcons {
     }
     val Settings: ImageVector = run {
         val gearPath = PathParser().parsePathString(
-            "M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
+            "M10.14 4.53L10.33 2.04L13.67 2.04L13.86 4.53A7.7 7.7 0 0 1 15.97 5.40L17.87 3.78L20.22 6.13L18.60 8.03A7.7 7.7 0 0 1 19.47 10.14L21.96 10.33L21.96 13.67L19.47 13.86A7.7 7.7 0 0 1 18.60 15.97L20.22 17.87L17.87 20.22L15.97 18.60A7.7 7.7 0 0 1 13.86 19.47L13.67 21.96L10.33 21.96L10.14 19.47A7.7 7.7 0 0 1 8.03 18.60L6.13 20.22L3.78 17.87L5.40 15.97A7.7 7.7 0 0 1 4.53 13.86L2.04 13.67L2.04 10.33L4.53 10.14A7.7 7.7 0 0 1 5.40 8.03L3.78 6.13L6.13 3.78L8.03 5.40A7.7 7.7 0 0 1 10.14 4.53Z"
         ).toNodes()
         val hubPath = PathParser().parsePathString(
-            "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z"
+            "M12 16.2a4.2 4.2 0 1 0 0-8.4 4.2 4.2 0 0 0 0 8.4z"
         ).toNodes()
 
         ImageVector.Builder(
@@ -107,17 +107,96 @@ object DexoIcons {
         ).addPath(
             pathData = gearPath,
             stroke = SolidColor(Color.Black),
-            strokeLineWidth = 2.0f,
+            strokeLineWidth = 1.8f,
             strokeLineCap = StrokeCap.Round,
             strokeLineJoin = StrokeJoin.Round
         ).addPath(
             pathData = hubPath,
             stroke = SolidColor(Color.Black),
-            strokeLineWidth = 2.0f,
+            strokeLineWidth = 1.8f,
             strokeLineCap = StrokeCap.Round,
             strokeLineJoin = StrokeJoin.Round
         ).build()
     }
+
+    val Sliders: ImageVector = strokedIcon("Sliders") {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.8f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        ) {
+            moveTo(4f, 7f)
+            lineTo(13f, 7f)
+            moveTo(17f, 7f)
+            lineTo(20f, 7f)
+            moveTo(4f, 17f)
+            lineTo(7f, 17f)
+            moveTo(11f, 17f)
+            lineTo(20f, 17f)
+            moveTo(13f, 7f)
+            arcTo(2f, 2f, 0f, isMoreThanHalf = true, isPositiveArc = true, 17f, 7f)
+            arcTo(2f, 2f, 0f, isMoreThanHalf = true, isPositiveArc = true, 13f, 7f)
+            moveTo(7f, 17f)
+            arcTo(2f, 2f, 0f, isMoreThanHalf = true, isPositiveArc = true, 11f, 17f)
+            arcTo(2f, 2f, 0f, isMoreThanHalf = true, isPositiveArc = true, 7f, 17f)
+        }
+    }
+    val Warning: ImageVector = strokedIcon("Warning") {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 2.0f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        ) {
+            moveTo(12f, 4f)
+            lineTo(3f, 19.5f)
+            lineTo(21f, 19.5f)
+            close()
+            moveTo(12f, 10f)
+            lineTo(12f, 13.5f)
+            moveTo(12f, 16.5f)
+            lineTo(12.01f, 16.5f)
+        }
+    }
+
+    /** Icon drawn as 1.8-wide lines from SVG path data. */
+    private fun lineIcon(name: String, vararg paths: String): ImageVector =
+        ImageVector.Builder(name = name, defaultWidth = 24.dp, defaultHeight = 24.dp, viewportWidth = 24f, viewportHeight = 24f).apply {
+            for (data in paths) {
+                addPath(
+                    pathData = PathParser().parsePathString(data).toNodes(),
+                    stroke = SolidColor(Color.Black),
+                    strokeLineWidth = 1.8f,
+                    strokeLineCap = StrokeCap.Round,
+                    strokeLineJoin = StrokeJoin.Round
+                )
+            }
+        }.build()
+
+    // Home shortcuts
+    val Upload: ImageVector = lineIcon(
+        "Upload",
+        "M12 15.5V4M7.5 8.5L12 4L16.5 8.5",
+        "M4 15V18.5A1.5 1.5 0 0 0 5.5 20H18.5A1.5 1.5 0 0 0 20 18.5V15"
+    )
+    val ClipboardSend: ImageVector = lineIcon(
+        "ClipboardSend",
+        "M7.5 4.5H16.5A2.5 2.5 0 0 1 19 7V19A2.5 2.5 0 0 1 16.5 21.5H7.5A2.5 2.5 0 0 1 5 19V7A2.5 2.5 0 0 1 7.5 4.5Z",
+        "M10.2 2.5H13.8A1.2 1.2 0 0 1 15 3.7V5.3A1.2 1.2 0 0 1 13.8 6.5H10.2A1.2 1.2 0 0 1 9 5.3V3.7A1.2 1.2 0 0 1 10.2 2.5Z",
+        "M12 17V11M9.5 13.2L12 10.7L14.5 13.2"
+    )
+    val MirrorScreen: ImageVector = lineIcon(
+        "MirrorScreen",
+        "M5 5H9.5A2 2 0 0 1 11.5 7V17.5A2 2 0 0 1 9.5 19.5H5A2 2 0 0 1 3 17.5V7A2 2 0 0 1 5 5Z",
+        "M14.5 9.5L17 12L14.5 14.5M17 12H14.5",
+        "M20.5 6V18"
+    )
+    val PhoneControl: ImageVector = lineIcon(
+        "PhoneControl",
+        "M10 21.5H6.5A2.5 2.5 0 0 1 4 19V5A2.5 2.5 0 0 1 6.5 2.5H12.5A2.5 2.5 0 0 1 15 5V8.5",
+        "M11.5 11.5L20.5 14.9L16.6 16.5L15 20.4Z"
+    )
 
     // Actions & Navigation
     val ArrowBack: ImageVector = strokedIcon("ArrowBack") {

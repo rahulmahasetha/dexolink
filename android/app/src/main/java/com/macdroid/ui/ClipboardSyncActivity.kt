@@ -21,8 +21,24 @@ class ClipboardSyncActivity : Activity() {
         private const val TAG = "ClipboardSyncActivity"
     }
 
+    private var handled = false
+    private val timeout = Runnable { if (!handled) { handled = true; finish() } }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.decorView.postDelayed(timeout, 3000L)
+    }
+
+    /** Android 10+ lets an app read the clipboard only once its window has focus, not in onCreate. */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus || handled) return
+        handled = true
+        window.decorView.removeCallbacks(timeout)
+        syncClipboard()
+    }
+
+    private fun syncClipboard() {
         try {
             val connectionManager = MacDroidApplication.connectionManager
             val paired = connectionManager.trustStore.getPairedDevice()
@@ -31,14 +47,23 @@ class ClipboardSyncActivity : Activity() {
             val clipManager = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             val clip = clipManager?.primaryClip
             if (clip != null && clip.itemCount > 0) {
-                val text = clip.getItemAt(0)?.text?.toString()
+                val item = clip.getItemAt(0)
+                val uri = item?.uri
+                val mimeType = uri?.let { contentResolver.getType(it) }
+                if (uri != null && mimeType?.startsWith("image/") == true) {
+                    connectionManager.sendClipboardImageAsync(uri, mimeType)
+                    val status = if (connectionManager.hasAuthenticatedPeer()) "Sending picture to $peerName" else "Picture queued for $peerName"
+                    Toast.makeText(this, status, Toast.LENGTH_SHORT).show()
+                    return
+                }
+                val text = item?.text?.toString() ?: item?.coerceToText(this)?.toString()
                 if (!text.isNullOrBlank()) {
-                    val preview = if (text.length > 25) text.take(25) + "..." else text
-                    if (connectionManager.isConnected()) {
+                    val preview = connectionManager.clipboardManager.previewOf(text)
+                    if (connectionManager.hasAuthenticatedPeer()) {
                         val sent = connectionManager.sendClipboard(text, force = true)
                         if (sent) {
                             Toast.makeText(this, "Synced to $peerName: \"$preview\"", Toast.LENGTH_SHORT).show()
-                            Log.d(TAG, "Successfully synced clipboard to $peerName ($text)")
+                            Log.d(TAG, "Successfully synced clipboard to $peerName (${text.length} chars)")
                         } else {
                             Toast.makeText(this, "Clipboard already synced with $peerName", Toast.LENGTH_SHORT).show()
                         }

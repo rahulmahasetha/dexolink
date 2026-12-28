@@ -255,15 +255,17 @@ public final class UDPBeaconService {
         let devType = (json["deviceType"] as? String) ?? "android"
         let ipFromPacket = (json["ip"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let resolvedIP: String
-        if !ipFromPacket.isEmpty && ipFromPacket != "0.0.0.0" && ipFromPacket != "127.0.0.1" {
-            resolvedIP = ipFromPacket
-        } else if !fallbackIP.isEmpty && fallbackIP != "127.0.0.1" {
+        // The address the packet came from is the one we know we can reach.
+        if !fallbackIP.isEmpty && fallbackIP != "127.0.0.1" {
             resolvedIP = fallbackIP
+        } else if !ipFromPacket.isEmpty && ipFromPacket != "0.0.0.0" && ipFromPacket != "127.0.0.1" {
+            resolvedIP = ipFromPacket
         } else {
             return
         }
 
         let port = (json["port"] as? Int) ?? 52840
+        guard (1...65535).contains(port), !devId.isEmpty, devId.count <= 64, !devName.isEmpty, devName.count <= 200 else { return }
 
         DispatchQueue.main.async { [weak self] in
             self?.onBeaconReceived?(devId, devName, devType, resolvedIP, port)

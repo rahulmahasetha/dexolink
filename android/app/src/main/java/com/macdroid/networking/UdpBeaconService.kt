@@ -28,7 +28,7 @@ class UdpBeaconService private constructor(private val context: Context) {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var listenJob: Job? = null
     private var beaconJob: Job? = null
-    private var socket: DatagramSocket? = null
+    @Volatile private var socket: DatagramSocket? = null
 
     private var currentDeviceId: String = ""
     private var currentDeviceName: String = ""
@@ -40,6 +40,7 @@ class UdpBeaconService private constructor(private val context: Context) {
 
     @Volatile
     private var isBroadcastingPaused: Boolean = false
+    val isPaused: Boolean get() = isBroadcastingPaused
     private var burstCount = 0
     private val maxBurstCount = 4
 
@@ -103,28 +104,32 @@ class UdpBeaconService private constructor(private val context: Context) {
     private fun setupSocketAndListen() {
         listenJob?.cancel()
         listenJob = scope.launch {
-            try {
-                val ds = DatagramSocket(null).apply {
-                    reuseAddress = true
-                    broadcast = true
-                    bind(InetSocketAddress(BEACON_PORT))
-                }
-                socket = ds
-                Log.d(TAG, "UDP socket bound to $BEACON_PORT successfully")
+            while (isActive && isRunning) {
+                var ds: DatagramSocket? = null
+                try {
+                    ds = DatagramSocket(null).apply {
+                        reuseAddress = true
+                        broadcast = true
+                        bind(InetSocketAddress(BEACON_PORT))
+                    }
+                    socket = ds
+                    Log.d(TAG, "UDP socket bound to $BEACON_PORT successfully")
 
-                val buffer = ByteArray(4096)
-                while (isActive && isRunning) {
-                    val packet = DatagramPacket(buffer, buffer.size)
-                    ds.receive(packet)
+                    val buffer = ByteArray(4096)
+                    while (isActive && isRunning) {
+                        val packet = DatagramPacket(buffer, buffer.size)
+                        ds.receive(packet)
 
-                    val senderIp = packet.address?.hostAddress ?: ""
-                    val jsonStr = String(packet.data, 0, packet.length, Charsets.UTF_8)
-                    handleIncomingPacket(jsonStr, senderIp)
+                        val senderIp = packet.address?.hostAddress ?: ""
+                        val jsonStr = String(packet.data, 0, packet.length, Charsets.UTF_8)
+                        handleIncomingPacket(jsonStr, senderIp)
+                    }
+                } catch (e: Exception) {
+                    if (isRunning && isActive) Log.w(TAG, "UDP listener encountered error, retrying: ${e.message}")
+                } finally {
+                    try { ds?.close() } catch (e: Exception) {}
                 }
-            } catch (e: Exception) {
-                if (isRunning) {
-                    Log.w(TAG, "UDP listener encountered error: ${e.message}")
-                }
+                delay(5000L)
             }
         }
     }
@@ -197,14 +202,16 @@ class UdpBeaconService private constructor(private val context: Context) {
             val devType = json.optString("deviceType", "mac")
             val ipFromPacket = json.optString("ip", "").trim()
             val resolvedIp = when {
-                ipFromPacket.isNotEmpty() && ipFromPacket != "0.0.0.0" && ipFromPacket != "127.0.0.1" -> ipFromPacket
+                // The address the packet came from is the one we know we can reach.
                 fallbackIp.isNotEmpty() && fallbackIp != "127.0.0.1" -> fallbackIp
+                ipFromPacket.isNotEmpty() && ipFromPacket != "0.0.0.0" && ipFromPacket != "127.0.0.1" -> ipFromPacket
                 else -> return
             }
 
             val port = json.optInt("port", 52840)
+            if (port !in 1..65535) return
 
-            onBeaconReceived?.invoke(devId, devName, devType, resolvedIp, port)
+            onBeaconReceived?.invoke(devId.take(64), devName.take(100), devType, resolvedIp, port)
         } catch (e: Exception) {
             // Non-JSON or malformed packet, ignore
         }

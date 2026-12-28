@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>DexoLink Remote</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+
+  <main id="home" class="view home">
+    <header class="masthead">
+      <div class="brand">
+        <img src="icon.svg" alt="" width="36" height="36">
+        <span>DexoLink <em>Remote</em></span>
+      </div>
+      <p>Share or view a screen from any browser. Nothing to install, encrypted end to end.</p>
+    </header>
+
+    <div class="cards">
+      <section class="card" id="card-share">
+        <h2>Share my screen</h2>
+        <p class="muted">Let someone see this computer — the whole screen, one window or a tab.</p>
+        <div class="segmented" role="radiogroup" aria-label="Connection type">
+          <button type="button" role="radio" data-mode="code" aria-checked="true">One-time code</button>
+          <button type="button" role="radio" data-mode="device" aria-checked="false">Saved device</button>
+        </div>
+        <form id="share-form" class="stack" novalidate>
+          <div id="device-fields" class="stack" hidden>
+            <label>Device name
+              <input id="device-name" maxlength="40" autocomplete="off" placeholder="e.g. Office iMac">
+            </label>
+            <label>Choose a 6-digit PIN
+              <input id="device-pin" type="password" inputmode="numeric" maxlength="6" autocomplete="new-password" placeholder="••••••">
+            </label>
+          </div>
+          <label class="check"><input type="checkbox" id="ask-first" checked> Ask me before anyone connects</label>
+          <button class="primary" id="share-btn" type="submit">Share this screen</button>
+          <p class="hint" id="share-hint"></p>
+        </form>
+      </section>
+
+      <section class="card" id="card-code">
+        <h2>Enter support code</h2>
+        <p class="muted">Got a 12-digit code from someone? Enter it to see their screen.</p>
+        <form id="code-form" class="stack" novalidate>
+          <label>Support code
+            <input id="code-input" class="code-input" inputmode="numeric" autocomplete="off" placeholder="0000-0000-0000" maxlength="14">
+          </label>
+          <label>Your name
+            <input id="viewer-name" maxlength="40" autocomplete="nickname" placeholder="Shown to the person sharing">
+          </label>
+          <button class="primary" id="code-connect" type="submit">Connect</button>
+          <p class="error" id="code-error" role="alert"></p>
+        </form>
+      </section>
+
+      <section class="card" id="card-devices">
+        <h2>Connect to my devices</h2>
+        <p class="muted">Browsers that are sharing as a saved device show up here.</p>
+        <ul id="device-list" class="device-list"></ul>
+        <p id="device-empty" class="empty">No devices online. On the computer you want to reach, choose <strong>Saved device</strong> and share.</p>
+      </section>
+    </div>
+
+    <footer class="footnote">
+      Video, audio and control travel directly between the two browsers over WebRTC (DTLS-SRTP).
+      The server only introduces them. Browsers can't move your real mouse or press keys —
+      viewers can point, annotate, type messages and exchange clipboard text.
+    </footer>
+  </main>
+
+  <main id="host" class="view host" hidden>
+    <div id="share-banner" class="share-banner" hidden>
+      <span class="pulse" aria-hidden="true"></span>
+      <strong>Your screen is being shared with <span id="banner-viewer"></span></strong>
+      <button id="banner-stop" class="danger">Stop sharing</button>
+    </div>
+
+    <div class="host-grid">
+      <aside class="panel host-side">
+        <div class="brand small"><img src="icon.svg" alt="" width="24" height="24"><span>DexoLink <em>Remote</em></span></div>
+
+        <div id="code-box" class="code-box" hidden>
+          <h3>Your support code</h3>
+          <div id="host-code" class="big-code">————-————-————</div>
+          <div class="code-meta">
+            <span id="code-timer" class="muted"></span>
+            <span class="spacer"></span>
+            <button id="copy-code" class="ghost small">Copy</button>
+            <button id="new-code" class="ghost small">New code</button>
+          </div>
+          <p class="muted">Read this code to the person helping you. It works once.</p>
+        </div>
+
+        <div id="device-box" class="code-box" hidden>
+          <h3 id="device-title"></h3>
+          <p class="muted">This device is online. From another browser, open DexoLink Remote, pick it under <strong>Connect to my devices</strong> and enter the PIN. It stays available while this tab is open.</p>
+        </div>
+
+        <dl class="facts">
+          <dt>Status</dt><dd id="host-status">Waiting for someone to connect</dd>
+          <dt>Safety code</dt><dd id="host-safety" class="safety">—</dd>
+          <dt>Stream</dt><dd id="host-stats">—</dd>
+          <dt>Native control</dt><dd id="host-native">Checking…</dd>
+        </dl>
+
+        <label class="switch"><input type="checkbox" id="allow-control" checked><span>Allow remote control</span></label>
+        <p class="hint">Lets the viewer send pointer and keyboard input. In a browser this shows their cursor and typing here; real control needs the DexoLink native helper.</p>
+
+        <div class="row">
+          <button id="kick-btn" disabled>Disconnect viewer</button>
+          <button id="stop-btn" class="danger">Stop sharing</button>
+        </div>
+      </aside>
+
+      <section class="panel preview-panel">
+        <div class="preview-box">
+          <video id="host-preview" muted playsinline autoplay></video>
+          <canvas id="host-overlay"></canvas>
+        </div>
+        <p class="hint">What the viewer sees. Their pointer, clicks and laser marks appear on top.</p>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head"><h3>Remote typing</h3><button id="typing-clear" class="ghost small">Clear</button></div>
+        <pre id="typing-log" class="typing-log" aria-live="polite"></pre>
+      </section>
+
+      <section class="panel">
+        <h3>Clipboard</h3>
+        <div id="incoming-clip" class="incoming" hidden>
+          <p class="muted">From the viewer</p>
+          <textarea id="incoming-clip-text" readonly rows="3"></textarea>
+          <button id="incoming-copy">Copy</button>
+        </div>
+        <textarea id="host-clip-text" rows="3" placeholder="Type or paste text to send to the viewer"></textarea>
+        <div class="row">
+          <button id="host-clip-read" class="ghost">Send my clipboard</button>
+          <button id="host-clip-send">Send text</button>
+        </div>
+      </section>
+    </div>
+
+    <dialog id="join-dialog" class="dialog">
+      <h3><span id="join-name"></span> wants to see your screen</h3>
+      <p class="muted">Only allow people you trust. They will see everything you are sharing.</p>
+      <div class="row end">
+        <button id="join-deny">Deny</button>
+        <button id="join-allow" class="primary">Allow</button>
+      </div>
+    </dialog>
+  </main>
+
+  <main id="viewer" class="view viewer" hidden>
+    <div id="stage" class="stage" tabindex="0">
+      <div id="stage-inner" class="stage-inner">
+        <video id="remote-video" playsinline autoplay></video>
+        <canvas id="viewer-overlay"></canvas>
+      </div>
+      <div id="stage-message" class="stage-message">
+        <div class="spinner"></div>
+        <p id="stage-text">Connecting…</p>
+      </div>
+      <button id="unmute" class="unmute" hidden>Click to turn on sound</button>
+    </div>
+
+    <div id="toolbar" class="toolbar" role="toolbar" aria-label="Session controls">
+      <div id="tb-handle" class="tb-handle" title="Drag to move">
+        <svg viewBox="0 0 24 24"><circle cx="9" cy="6" r="1.5"/><circle cx="15" cy="6" r="1.5"/><circle cx="9" cy="12" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="9" cy="18" r="1.5"/><circle cx="15" cy="18" r="1.5"/></svg>
+      </div>
+      <span id="tb-dot" class="dot" title="Connection"></span>
+      <div class="tb-info">
+        <strong id="tb-host">Connecting</strong>
+        <span id="tb-stats">—</span>
+      </div>
+      <span id="tb-safety" class="tb-safety" title="Safety code — it should match the one on the shared screen"></span>
+      <div class="tb-actions">
+        <button id="tb-control" class="tb-btn" aria-pressed="false" title="Send your pointer and keyboard">
+          <svg viewBox="0 0 24 24"><path d="M5 3l14 8-6 2-2 6z"/></svg><span>Control</span>
+        </button>
+        <button id="tb-laser" class="tb-btn" aria-pressed="false" title="Laser pointer and highlights">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg><span>Laser</span>
+        </button>
+        <button id="tb-clip" class="tb-btn" aria-pressed="false" title="Clipboard">
+          <svg viewBox="0 0 24 24"><rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 3h6v3H9z"/></svg><span>Clipboard</span>
+        </button>
+        <button id="tb-quality" class="tb-btn" title="Switch between sharp text and smooth motion">
+          <svg viewBox="0 0 24 24"><path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/></svg><span id="tb-quality-label">Sharp</span>
+        </button>
+        <button id="tb-mute" class="tb-btn" aria-pressed="false" title="Mute audio">
+          <svg viewBox="0 0 24 24"><path d="M4 9h4l5-4v14l-5-4H4z"/><path d="M16.5 8.5a5 5 0 0 1 0 7"/></svg><span id="tb-mute-label">Mute</span>
+        </button>
+        <button id="tb-full" class="tb-btn" title="Fullscreen (double-click)">
+          <svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg><span>Fullscreen</span>
+        </button>
+        <button id="tb-end" class="tb-btn danger" title="Disconnect">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg><span>Disconnect</span>
+        </button>
+      </div>
+      <button id="tb-collapse" class="tb-collapse" title="Collapse toolbar (F9)" aria-expanded="true">
+        <svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg>
+      </button>
+    </div>
+
+    <div id="clip-panel" class="clip-panel" hidden>
+      <div class="panel-head"><h3>Clipboard</h3><button id="clip-close" class="ghost small">Close</button></div>
+      <textarea id="clip-out" rows="3" placeholder="Text to send to the shared computer"></textarea>
+      <div class="row">
+        <button id="clip-read" class="ghost">Send my clipboard</button>
+        <button id="clip-send">Send text</button>
+      </div>
+      <div id="clip-in-box" class="incoming" hidden>
+        <p class="muted">From the host</p>
+        <textarea id="clip-in" rows="3" readonly></textarea>
+        <button id="clip-copy">Copy</button>
+      </div>
+      <p class="hint">Browsers can't type into the remote computer. What you type in Control mode appears in the host's “Remote typing” panel.</p>
+    </div>
+  </main>
+</body>
+</html>

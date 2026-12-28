@@ -192,10 +192,44 @@ class BackgroundClipboardSyncTest {
 
         // Simulate incoming clip from Mac
         val incomingFromMac = "Copied on MacBook Pro"
-        manager.handleMessage(incomingFromMac)
-        // Note: in unit test, clipboardManager is null so handleMessage returns false (no clip service),
-        // but hash is recorded in recentReceivedHashes
-        assertFalse("Echo loop prevention must block sending back text just received from Mac", manager.canSend(incomingFromMac))
+        manager.isApplyingRemoteClip = true
+        assertFalse("Echo loop prevention must block sending while applying remote clip", manager.canSend(incomingFromMac))
+        manager.isApplyingRemoteClip = false
+    }
+
+    @Test
+    fun testReCopyingTextAfterDifferentCopyIsNotBlocked() {
+        val fakeContext = createFakeContext()
+        val manager = MacDroidClipboardManager(fakeContext)
+        manager.syncMode = ClipboardSyncMode.TWO_WAY
+
+        val textA = "Code snippet A"
+        val textB = "Code snippet B"
+
+        // Send A
+        assertTrue(manager.canSend(textA))
+        manager.markSent(textA)
+        assertFalse("Immediate duplicate of A is blocked", manager.canSend(textA))
+
+        // Send B
+        assertTrue(manager.canSend(textB))
+        manager.markSent(textB)
+        assertFalse("Immediate duplicate of B is blocked", manager.canSend(textB))
+
+        // Re-copy A
+        assertTrue("Re-copying A after copying B must NOT be blocked", manager.canSend(textA))
+    }
+
+    @Test
+    fun testRemoteWriteFlagSuppressesEcho() {
+        val fakeContext = createFakeContext()
+        val manager = MacDroidClipboardManager(fakeContext)
+        manager.syncMode = ClipboardSyncMode.TWO_WAY
+
+        manager.isApplyingRemoteClip = true
+        assertFalse("While remote clip is being applied, local change sends must be suppressed", manager.canSend("Any text"))
+        manager.isApplyingRemoteClip = false
+        assertTrue("After remote clip is applied, local user copies must be allowed", manager.canSend("Any text"))
     }
 
     @Test

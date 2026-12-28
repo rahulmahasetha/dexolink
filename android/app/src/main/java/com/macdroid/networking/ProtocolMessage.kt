@@ -33,7 +33,14 @@ enum class MessageType(val value: String) {
     STREAM_FRAME("STREAM_FRAME"),
     STREAM_STOP("STREAM_STOP"),
     DESKTOP_INPUT_EVENT("DESKTOP_INPUT_EVENT"),
-    WEBRTC_SIGNAL("WEBRTC_SIGNAL");
+    WEBRTC_SIGNAL("WEBRTC_SIGNAL"),
+    CLIPBOARD_IMAGE_META("CLIPBOARD_IMAGE_META"),
+    CLIPBOARD_IMAGE_CHUNK("CLIPBOARD_IMAGE_CHUNK"),
+    CLIPBOARD_IMAGE_COMPLETE("CLIPBOARD_IMAGE_COMPLETE"),
+    DEVICE_NOTIFICATION("DEVICE_NOTIFICATION"),
+    DEVICE_NOTIFICATION_ACK("DEVICE_NOTIFICATION_ACK"),
+    DEVICE_NOTIFICATION_DISMISS("DEVICE_NOTIFICATION_DISMISS"),
+    DISCONNECT("DISCONNECT");
 
     companion object {
         fun fromValue(value: String): MessageType? {
@@ -57,13 +64,17 @@ sealed class ProtocolMessage {
                 MessageType.HELLO -> HelloMessage(
                     version = json.optInt("version", 1),
                     deviceId = json.optString("deviceId", ""),
-                    deviceName = json.optString("deviceName", "")
+                    deviceName = json.optString("deviceName", ""),
+                    caps = readCaps(json),
+                    platform = json.optString("platform", "")
                 )
                 MessageType.HELLO_ACK -> HelloAckMessage(
                     version = json.optInt("version", 1),
                     deviceId = json.optString("deviceId", ""),
                     deviceName = json.optString("deviceName", ""),
-                    paired = json.optBoolean("paired", false)
+                    paired = json.optBoolean("paired", false),
+                    caps = readCaps(json),
+                    platform = json.optString("platform", "")
                 )
                 MessageType.PAIR_REQUEST -> PairRequestMessage(
                     publicKey = json.optString("publicKey", "")
@@ -125,10 +136,53 @@ sealed class ProtocolMessage {
                 MessageType.PONG -> PongMessage
                 MessageType.CLIPBOARD_PUSH -> ClipboardPushMessage(
                     sequenceNumber = json.optInt("sequenceNumber", 0),
-                    content = json.optString("content", "")
+                    content = json.optString("content", ""),
+                    id = json.optString("id", java.util.UUID.randomUUID().toString()),
+                    hash = json.optString("hash", ""),
+                    originDeviceId = json.optString("originDeviceId", ""),
+                    timestamp = json.optLong("timestamp", System.currentTimeMillis())
                 )
                 MessageType.CLIPBOARD_ACK -> ClipboardAckMessage(
-                    sequenceNumber = json.optInt("sequenceNumber", 0)
+                    sequenceNumber = json.optInt("sequenceNumber", 0),
+                    id = json.optString("id", ""),
+                    hash = json.optString("hash", ""),
+                    originDeviceId = json.optString("originDeviceId", "")
+                )
+                MessageType.CLIPBOARD_IMAGE_META -> ClipboardImageMetaMessage(
+                    id = json.optString("id", ""),
+                    hash = json.optString("hash", ""),
+                    originDeviceId = json.optString("originDeviceId", ""),
+                    mimeType = json.optString("mimeType", "image/png"),
+                    totalBytes = json.optLong("totalBytes", 0L),
+                    width = json.optInt("width", 0),
+                    height = json.optInt("height", 0)
+                )
+                MessageType.CLIPBOARD_IMAGE_CHUNK -> ClipboardImageChunkMessage(
+                    id = json.optString("id", ""),
+                    offset = json.optLong("offset", 0L),
+                    data = json.optString("data", "")
+                )
+                MessageType.CLIPBOARD_IMAGE_COMPLETE -> ClipboardImageCompleteMessage(
+                    id = json.optString("id", ""),
+                    hash = json.optString("hash", "")
+                )
+                MessageType.DEVICE_NOTIFICATION -> DeviceNotificationMessage(
+                    id = json.optString("id", ""),
+                    appName = json.optString("appName", ""),
+                    title = json.optString("title", ""),
+                    text = json.optString("text", ""),
+                    timestamp = json.optLong("timestamp", System.currentTimeMillis()),
+                    packageName = if (json.has("packageName") && !json.isNull("packageName")) json.getString("packageName") else null,
+                    originDeviceId = if (json.has("originDeviceId") && !json.isNull("originDeviceId")) json.getString("originDeviceId") else null
+                )
+                MessageType.DEVICE_NOTIFICATION_ACK -> DeviceNotificationAckMessage(
+                    id = json.optString("id", "")
+                )
+                MessageType.DEVICE_NOTIFICATION_DISMISS -> DeviceNotificationDismissMessage(
+                    id = json.optString("id", "")
+                )
+                MessageType.DISCONNECT -> DisconnectMessage(
+                    reason = json.optString("reason", "user")
                 )
                 MessageType.CLIPBOARD_MODE -> ClipboardModeMessage(
                     mode = json.optString("mode", "two_way")
@@ -177,7 +231,8 @@ sealed class ProtocolMessage {
                     format = json.optString("format", "jpeg"),
                     width = json.optInt("width", 0),
                     height = json.optInt("height", 0),
-                    data = json.optString("data", "")
+                    data = json.optString("data", ""),
+                    keyframe = json.optBoolean("keyframe", false)
                 )
                 MessageType.STREAM_STOP -> StreamStopMessage(
                     streamId = json.optString("streamId", ""),
@@ -189,7 +244,11 @@ sealed class ProtocolMessage {
                     x = json.optDouble("x", 0.0),
                     y = json.optDouble("y", 0.0),
                     button = json.optInt("button", 0),
-                    key = if (json.has("key") && !json.isNull("key")) json.getString("key") else null
+                    key = if (json.has("key") && !json.isNull("key")) json.getString("key") else null,
+                    modifiers = json.optInt("modifiers", 0),
+                    dx = json.optDouble("dx", 0.0),
+                    dy = json.optDouble("dy", 0.0),
+                    text = if (json.has("text") && !json.isNull("text")) json.getString("text") else null
                 )
                 MessageType.WEBRTC_SIGNAL -> WebRtcSignalMessage(
                     streamId = json.optString("streamId", ""),
@@ -208,20 +267,55 @@ sealed class ProtocolMessage {
                 )
             }
         }
+
+        private fun readCaps(json: JSONObject): Set<String> {
+            val arr = json.optJSONArray("caps") ?: return emptySet()
+            val out = mutableSetOf<String>()
+            for (i in 0 until arr.length()) arr.optString(i, null)?.let { out.add(it) }
+            return out
+        }
+
+        private fun JSONObject.putCaps(caps: Set<String>, platform: String) {
+            if (caps.isNotEmpty()) put("caps", org.json.JSONArray(caps.toList()))
+            if (platform.isNotEmpty()) put("platform", platform)
+        }
     }
 }
 
-data class HelloMessage(val version: Int, val deviceId: String, val deviceName: String) : ProtocolMessage() {
+object PeerCaps {
+    const val BINARY = "bin"
+    const val H264 = "h264"
+    const val TLS = "tls"
+    const val MULTI = "multi"
+    val local: Set<String> = setOf(BINARY, H264, TLS, MULTI)
+}
+
+data class HelloMessage(
+    val version: Int,
+    val deviceId: String,
+    val deviceName: String,
+    val caps: Set<String> = emptySet(),
+    val platform: String = ""
+) : ProtocolMessage() {
     override val type = MessageType.HELLO
     override fun toJson() = JSONObject().apply {
         put("type", type.value)
         put("version", version)
         put("deviceId", deviceId)
         put("deviceName", deviceName)
+        if (caps.isNotEmpty()) put("caps", org.json.JSONArray(caps.toList()))
+        if (platform.isNotEmpty()) put("platform", platform)
     }
 }
 
-data class HelloAckMessage(val version: Int, val deviceId: String, val deviceName: String, val paired: Boolean) : ProtocolMessage() {
+data class HelloAckMessage(
+    val version: Int,
+    val deviceId: String,
+    val deviceName: String,
+    val paired: Boolean,
+    val caps: Set<String> = emptySet(),
+    val platform: String = ""
+) : ProtocolMessage() {
     override val type = MessageType.HELLO_ACK
     override fun toJson() = JSONObject().apply {
         put("type", type.value)
@@ -229,6 +323,8 @@ data class HelloAckMessage(val version: Int, val deviceId: String, val deviceNam
         put("deviceId", deviceId)
         put("deviceName", deviceName)
         put("paired", paired)
+        if (caps.isNotEmpty()) put("caps", org.json.JSONArray(caps.toList()))
+        if (platform.isNotEmpty()) put("platform", platform)
     }
 }
 
@@ -294,14 +390,16 @@ data class FileMetaMessage(val transferId: String, val fileId: String, val name:
     }
 }
 
-data class FileChunkMessage(val fileId: String, val offset: Long, val data: String = "") : ProtocolMessage() {
+class FileChunkMessage(val fileId: String, val offset: Long, val data: String = "", val bytes: ByteArray? = null) : ProtocolMessage() {
     override val type = MessageType.FILE_CHUNK
     override fun toJson() = JSONObject().apply {
         put("type", type.value)
         put("fileId", fileId)
         put("offset", offset)
-        put("data", data)
+        put("data", if (bytes != null) android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP) else data)
     }
+
+    fun payload(): ByteArray = bytes ?: android.util.Base64.decode(data, android.util.Base64.NO_WRAP)
 }
 
 data class FileCompleteMessage(val fileId: String, val sha256: String) : ProtocolMessage() {
@@ -379,20 +477,129 @@ object PongMessage : ProtocolMessage() {
     }
 }
 
-data class ClipboardPushMessage(val sequenceNumber: Int, val content: String) : ProtocolMessage() {
+data class ClipboardPushMessage(
+    val sequenceNumber: Int,
+    val content: String,
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val hash: String = "",
+    val originDeviceId: String = "",
+    val timestamp: Long = System.currentTimeMillis()
+) : ProtocolMessage() {
     override val type = MessageType.CLIPBOARD_PUSH
     override fun toJson() = JSONObject().apply {
         put("type", type.value)
         put("sequenceNumber", sequenceNumber)
         put("content", content)
+        put("id", id)
+        if (hash.isNotEmpty()) put("hash", hash)
+        if (originDeviceId.isNotEmpty()) put("originDeviceId", originDeviceId)
+        put("timestamp", timestamp)
     }
 }
 
-data class ClipboardAckMessage(val sequenceNumber: Int) : ProtocolMessage() {
+data class ClipboardAckMessage(
+    val sequenceNumber: Int,
+    val id: String = "",
+    val hash: String = "",
+    val originDeviceId: String = ""
+) : ProtocolMessage() {
     override val type = MessageType.CLIPBOARD_ACK
     override fun toJson() = JSONObject().apply {
         put("type", type.value)
         put("sequenceNumber", sequenceNumber)
+        if (id.isNotEmpty()) put("id", id)
+        if (hash.isNotEmpty()) put("hash", hash)
+        if (originDeviceId.isNotEmpty()) put("originDeviceId", originDeviceId)
+    }
+}
+
+data class ClipboardImageMetaMessage(
+    val id: String,
+    val hash: String,
+    val originDeviceId: String,
+    val mimeType: String = "image/png",
+    val totalBytes: Long,
+    val width: Int = 0,
+    val height: Int = 0
+) : ProtocolMessage() {
+    override val type = MessageType.CLIPBOARD_IMAGE_META
+    override fun toJson() = JSONObject().apply {
+        put("type", type.value)
+        put("id", id)
+        put("hash", hash)
+        put("originDeviceId", originDeviceId)
+        put("mimeType", mimeType)
+        put("totalBytes", totalBytes)
+        put("width", width)
+        put("height", height)
+    }
+}
+
+data class ClipboardImageChunkMessage(
+    val id: String,
+    val offset: Long,
+    val data: String
+) : ProtocolMessage() {
+    override val type = MessageType.CLIPBOARD_IMAGE_CHUNK
+    override fun toJson() = JSONObject().apply {
+        put("type", type.value)
+        put("id", id)
+        put("offset", offset)
+        put("data", data)
+    }
+}
+
+data class ClipboardImageCompleteMessage(
+    val id: String,
+    val hash: String
+) : ProtocolMessage() {
+    override val type = MessageType.CLIPBOARD_IMAGE_COMPLETE
+    override fun toJson() = JSONObject().apply {
+        put("type", type.value)
+        put("id", id)
+        put("hash", hash)
+    }
+}
+
+data class DeviceNotificationMessage(
+    val id: String,
+    val appName: String,
+    val title: String,
+    val text: String,
+    val timestamp: Long = System.currentTimeMillis(),
+    val packageName: String? = null,
+    val originDeviceId: String? = null
+) : ProtocolMessage() {
+    override val type = MessageType.DEVICE_NOTIFICATION
+    override fun toJson() = JSONObject().apply {
+        put("type", type.value)
+        put("id", id)
+        put("appName", appName)
+        put("title", title)
+        put("text", text)
+        put("timestamp", timestamp)
+        if (packageName != null) put("packageName", packageName)
+        if (originDeviceId != null) put("originDeviceId", originDeviceId)
+    }
+}
+
+data class DeviceNotificationAckMessage(
+    val id: String
+) : ProtocolMessage() {
+    override val type = MessageType.DEVICE_NOTIFICATION_ACK
+    override fun toJson() = JSONObject().apply {
+        put("type", type.value)
+        put("id", id)
+    }
+}
+
+data class DeviceNotificationDismissMessage(
+    val id: String
+) : ProtocolMessage() {
+    override val type = MessageType.DEVICE_NOTIFICATION_DISMISS
+    override fun toJson() = JSONObject().apply {
+        put("type", type.value)
+        put("id", id)
     }
 }
 
@@ -498,13 +705,15 @@ data class StreamResponseMessage(
     }
 }
 
-data class StreamFrameMessage(
+class StreamFrameMessage(
     val streamId: String,
     val sequence: Long,
     val format: String,
     val width: Int,
     val height: Int,
-    val data: String
+    val data: String = "",
+    val keyframe: Boolean = false,
+    val bytes: ByteArray? = null
 ) : ProtocolMessage() {
     override val type = MessageType.STREAM_FRAME
     override fun toJson() = JSONObject().apply {
@@ -514,8 +723,11 @@ data class StreamFrameMessage(
         put("format", format)
         put("width", width)
         put("height", height)
-        put("data", data)
+        put("keyframe", keyframe)
+        put("data", if (bytes != null) android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP) else data)
     }
+
+    fun payload(): ByteArray = bytes ?: android.util.Base64.decode(data, android.util.Base64.DEFAULT)
 }
 
 data class StreamStopMessage(
@@ -536,7 +748,11 @@ data class DesktopInputEventMessage(
     val x: Double,
     val y: Double,
     val button: Int = 0,
-    val key: String? = null
+    val key: String? = null,
+    val modifiers: Int = 0,
+    val dx: Double = 0.0,
+    val dy: Double = 0.0,
+    val text: String? = null
 ) : ProtocolMessage() {
     override val type = MessageType.DESKTOP_INPUT_EVENT
     override fun toJson() = JSONObject().apply {
@@ -547,6 +763,10 @@ data class DesktopInputEventMessage(
         put("y", y)
         put("button", button)
         key?.let { put("key", it) }
+        if (modifiers != 0) put("modifiers", modifiers)
+        if (dx != 0.0) put("dx", dx)
+        if (dy != 0.0) put("dy", dy)
+        text?.let { put("text", it) }
     }
 }
 
@@ -575,3 +795,11 @@ data class WebRtcSignalMessage(
 }
 
 
+
+data class DisconnectMessage(val reason: String = "user") : ProtocolMessage() {
+    override val type = MessageType.DISCONNECT
+    override fun toJson() = JSONObject().apply {
+        put("type", type.value)
+        put("reason", reason)
+    }
+}

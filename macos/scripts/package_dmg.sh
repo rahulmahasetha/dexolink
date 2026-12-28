@@ -69,8 +69,22 @@ if [ -f "$LOGO_PATH" ]; then
     rm -rf "$ICONSET"
 fi
 
+BUILD_DATE="$(date +'%Y-%m-%d')"
+BUILD_TIME="$(date +'%H:%M:%S %Z')"
+BUILD_TIMESTAMP="$(date +'%b %d, %Y at %H:%M:%S')"
+
+echo "Building DexoLink CoreMediaIO DAL Virtual Camera Plugin (legacy macOS 13 fallback)..."
+"$MACOS_DIR/DexoLinkCameraPlugin/build_plugin.sh"
+
+echo "Building DexoLink Camera Extension (CoreMediaIO system extension)..."
+EXT_BUILD_DIR="$DIST_DIR/extension_build"
+"$MACOS_DIR/DexoLinkCameraExtension/build_extension.sh" "$EXT_BUILD_DIR"
+mkdir -p "$APP_BUNDLE/Contents/Library/SystemExtensions"
+cp -R "$EXT_BUILD_DIR/com.dexolink.macos.camera.systemextension" "$APP_BUNDLE/Contents/Library/SystemExtensions/"
+rm -rf "$EXT_BUILD_DIR"
+
 echo "Writing Info.plist..."
-cat << 'EOF' > "$APP_BUNDLE/Contents/Info.plist"
+cat << EOF > "$APP_BUNDLE/Contents/Info.plist"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -88,9 +102,15 @@ cat << 'EOF' > "$APP_BUNDLE/Contents/Info.plist"
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>4.0.3</string>
+    <string>5.1.0</string>
     <key>CFBundleVersion</key>
-    <string>4.0.3</string>
+    <string>510</string>
+    <key>DexoLinkBuildDate</key>
+    <string>$BUILD_DATE</string>
+    <key>DexoLinkBuildTime</key>
+    <string>$BUILD_TIME</string>
+    <key>DexoLinkBuildTimestamp</key>
+    <string>$BUILD_TIMESTAMP</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -166,13 +186,43 @@ cat << 'EOF' > "$APP_BUNDLE/Contents/Info.plist"
 </plist>
 EOF
 
-echo "Signing DexoLink.app bundle with identifier com.dexolink.macos..."
-codesign --force --deep --sign - --timestamp=none --identifier "com.dexolink.macos" "$APP_BUNDLE"
+echo "Embedding DexoLinkCamera.plugin and install script..."
+cp -R "$MACOS_DIR/DexoLinkCameraPlugin/DexoLinkCamera.plugin" "$APP_BUNDLE/Contents/Resources/"
+cp "$MACOS_DIR/scripts/install_virtual_camera.sh" "$APP_BUNDLE/Contents/Resources/"
+
+SIGN_IDENTITY="${DEXOLINK_SIGNING_IDENTITY:-}"
+TEAM_PREFIX=""
+if [ -n "$DEXOLINK_TEAM_ID" ]; then
+    TEAM_PREFIX="$DEXOLINK_TEAM_ID."
+fi
+sed -e "s/\$(TeamIdentifierPrefix)/$TEAM_PREFIX/g" "$MACOS_DIR/DexoLinkCameraExtension/DexoLinkApp.entitlements" > "$DIST_DIR/app.entitlements"
+if [ -n "$SIGN_IDENTITY" ]; then
+    echo "Signing DexoLink.app with Developer ID '$SIGN_IDENTITY'..."
+    codesign --force --options runtime --timestamp --entitlements "$DIST_DIR/app.entitlements" --sign "$SIGN_IDENTITY" --identifier "com.dexolink.macos" "$APP_BUNDLE"
+else
+    # A stable local certificate keeps macOS privacy grants (Screen Recording, Accessibility)
+    # across rebuilds. The camera system extension still needs a Developer ID to activate.
+    LOCAL_KEYCHAIN="$("$SCRIPT_DIR/local_signing_identity.sh")"
+    echo "Signing DexoLink.app with the local 'DexoLink Local Signing' certificate..."
+    codesign --force --deep --keychain "$LOCAL_KEYCHAIN" --sign "DexoLink Local Signing" --timestamp=none --identifier "com.dexolink.macos" "$APP_BUNDLE"
+fi
+codesign --verify --deep "$APP_BUNDLE"
+codesign -dr - "$APP_BUNDLE" 2>&1 | grep designated
+rm -f "$DIST_DIR/app.entitlements"
 
 echo "Staging DMG creation in $STAGE_DIR..."
 rm -rf "$STAGE_DIR"/*
 cp -R "$APP_BUNDLE" "$STAGE_DIR/"
 ln -s /Applications "$STAGE_DIR/Applications"
+cp -R "$MACOS_DIR/DexoLinkCameraPlugin/DexoLinkCamera.plugin" "$STAGE_DIR/"
+cp "$MACOS_DIR/scripts/install_virtual_camera.sh" "$STAGE_DIR/Install_Virtual_Camera.sh"
+FULL_APK="$(ls "$MACOS_DIR"/../android/app/build/outputs/apk/full/release/app-full-release.apk 2>/dev/null | head -1)"
+if [ -n "$FULL_APK" ]; then
+    cp "$FULL_APK" "$STAGE_DIR/DexoLink-full.apk"
+    cp "$MACOS_DIR/../scripts/Install Full Edition on Android.command" "$STAGE_DIR/"
+    chmod +x "$STAGE_DIR/Install Full Edition on Android.command"
+fi
+chmod +x "$STAGE_DIR/Install_Virtual_Camera.sh"
 
 # Unmount any stale DexoLink volumes to prevent "Resource busy"
 hdiutil info | grep -E "/Volumes/DexoLink" | awk '{print $1}' | while read -r dev; do

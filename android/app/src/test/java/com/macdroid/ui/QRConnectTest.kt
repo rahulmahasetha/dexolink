@@ -22,30 +22,6 @@ class QRConnectTest {
     }
 
     @Test
-    fun testMobileConnectedDeviceModel() {
-        val dev1 = MobileConnectedDevice(
-            id = "mac_1",
-            name = "Rahul's MacBook",
-            status = "Connected",
-            isDirectIp = false
-        )
-        val dev2 = MobileConnectedDevice(
-            id = "win_1",
-            name = "Windows PC",
-            status = "Connected by IP",
-            isDirectIp = true
-        )
-
-        assertEquals("Rahul's MacBook", dev1.name)
-        assertEquals("Connected", dev1.status)
-        assertEquals(false, dev1.isDirectIp)
-
-        assertEquals("Windows PC", dev2.name)
-        assertEquals("Connected by IP", dev2.status)
-        assertEquals(true, dev2.isDirectIp)
-    }
-
-    @Test
     fun testNavTabEnum() {
         val tabs = NavTab.values()
         assertTrue(tabs.contains(NavTab.HOME))

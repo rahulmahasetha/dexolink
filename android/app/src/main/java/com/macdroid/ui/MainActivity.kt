@@ -84,7 +84,6 @@ class MainActivity : ComponentActivity(), ConnectionEventListener, DiscoveryList
     private val lastSyncedSnippet = mutableStateOf<String?>(null)
     private val lastPingLatency = mutableStateOf<Long?>(null)
     private val localDeviceName = mutableStateOf("")
-    private val isDiscoveryScanning = mutableStateOf(true)
     private var isManualPingRequested = false
 
     // File Sharing state
@@ -151,7 +150,6 @@ class MainActivity : ComponentActivity(), ConnectionEventListener, DiscoveryList
         } else {
             discoveryService.stopBrowsing()
         }
-        isDiscoveryScanning.value = discoveryService.isBrowsing
         for (device in discoveryService.discoveredDevices.values) {
             val existingIndex = discoveredDevices.indexOfFirst {
                 (!device.deviceId.isNullOrBlank() && it.deviceId == device.deviceId) ||
@@ -188,7 +186,7 @@ class MainActivity : ComponentActivity(), ConnectionEventListener, DiscoveryList
                         onDismissRequest = {
                             connectionManager.transferManager.declinePendingTransfer(pending.transferId)
                         },
-                        containerColor = Color.White,
+                        containerColor = DexoThemeColors.cardBackground,
                         shape = RoundedCornerShape(20.dp),
                         title = {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -196,7 +194,7 @@ class MainActivity : ComponentActivity(), ConnectionEventListener, DiscoveryList
                                     modifier = Modifier
                                         .size(36.dp)
                                         .clip(RoundedCornerShape(10.dp))
-                                        .background(Color(0xFFEFF6FF)),
+                                        .background(if (DexoThemeColors.isDark) Color(0xFF1E3A8A) else Color(0xFFEFF6FF)),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     DexoIcon(
@@ -211,7 +209,7 @@ class MainActivity : ComponentActivity(), ConnectionEventListener, DiscoveryList
                                     "Incoming File Transfer",
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 17.sp,
-                                    color = Color(0xFF0F172A)
+                                    color = DexoThemeColors.textPrimary
                                 )
                             }
                         },
@@ -220,18 +218,18 @@ class MainActivity : ComponentActivity(), ConnectionEventListener, DiscoveryList
                                 Text(
                                     "Your paired Mac (${pairedDevice.value?.deviceName ?: "Mac"}) wants to send a file to this device.",
                                     fontSize = 13.sp,
-                                    color = Color(0xFF334155)
+                                    color = DexoThemeColors.textSecondary
                                 )
                                 Text(
                                     "File Size: $formattedSize",
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = Color(0xFF0F172A)
+                                    color = DexoThemeColors.textPrimary
                                 )
                                 Text(
                                     "Auto-Accept is turned OFF in Settings. Would you like to accept this incoming file?",
                                     fontSize = 11.sp,
-                                    color = Color(0xFF64748B)
+                                    color = DexoThemeColors.textSecondary
                                 )
                             }
                         },
@@ -252,9 +250,9 @@ class MainActivity : ComponentActivity(), ConnectionEventListener, DiscoveryList
                                     connectionManager.transferManager.declinePendingTransfer(pending.transferId)
                                 },
                                 shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, Color(0xFFCBD5E1))
+                                border = BorderStroke(1.dp, DexoThemeColors.border)
                             ) {
-                                Text("Decline", color = Color(0xFF64748B))
+                                Text("Decline", color = DexoThemeColors.textSecondary)
                             }
                         }
                     )
@@ -307,12 +305,12 @@ class MainActivity : ComponentActivity(), ConnectionEventListener, DiscoveryList
                                 it.name.equals(paired.deviceName, ignoreCase = true)
                             }
                             if (matchingDiscovered != null) {
-                                connectionManager.connect(matchingDiscovered.host, matchingDiscovered.port)
+                                connectionManager.connect(matchingDiscovered.host, matchingDiscovered.port, expectsPaired = true)
                             } else {
                                 val host = connectionManager.lastConnectedHost ?: ""
                                 val port = if (connectionManager.lastConnectedPort > 0) connectionManager.lastConnectedPort else 52840
                                 if (host.isNotBlank()) {
-                                    connectionManager.connect(host, port)
+                                    if (!connectionManager.connectDevice(paired.deviceId)) connectionManager.connect(host, port, expectsPaired = true)
                                     pendingReconnectDeviceId = paired.deviceId
                                     pendingReconnectDeviceName = paired.deviceName
                                     discoveryService.startBrowsing()
@@ -370,21 +368,17 @@ class MainActivity : ComponentActivity(), ConnectionEventListener, DiscoveryList
                         discoveredDevices.clear()
                         discoveryService.stopBrowsing()
                         discoveryService.startBrowsing()
-                        isDiscoveryScanning.value = true
                         log("Refreshed Wi-Fi discovery")
                     },
-                    isScanning = isDiscoveryScanning.value,
                     onStartDiscovery = {
                         DexoLinkSettings.getInstance(this).setAutoDeviceDiscovery(true)
                         discoveredDevices.clear()
                         discoveryService.startBrowsing()
-                        isDiscoveryScanning.value = true
                         log("Started nearby device discovery")
                     },
                     onStopDiscovery = {
                         DexoLinkSettings.getInstance(this).setAutoDeviceDiscovery(false)
                         discoveryService.stopBrowsing()
-                        isDiscoveryScanning.value = false
                         log("Stopped device discovery")
                     },
                     onSendFiles = { uris ->
@@ -416,19 +410,20 @@ class MainActivity : ComponentActivity(), ConnectionEventListener, DiscoveryList
                         connectionManager.setDeviceName(newName)
                         localDeviceName.value = newName
                         discoveryService.stopAdvertising()
-                        discoveryService.startAdvertising(connectionManager.lastConnectedPort.takeIf { it > 0 } ?: 52840)
+                        discoveryService.startAdvertising(connectionManager.listeningPort.takeIf { it > 0 } ?: 52840)
                         log("Device renamed to $newName")
                         Toast.makeText(this, "Device renamed to $newName", Toast.LENGTH_SHORT).show()
                     },
-                    onRenamePaired = { newName ->
-                        val current = pairedDevice.value
-                        if (current != null) {
-                            val updated = current.copy(deviceName = newName)
-                            TrustStore.getInstance(this).setPairedDevice(updated)
-                            pairedDevice.value = updated
-                            log("Renamed paired Mac to $newName")
-                            Toast.makeText(this, "Paired device renamed to $newName", Toast.LENGTH_SHORT).show()
-                        }
+                    onRenamePaired = { deviceId, newName ->
+                        TrustStore.getInstance(this).renameDevice(deviceId, newName)
+                        pairedDevice.value = TrustStore.getInstance(this).getPairedDevice()
+                        log("Renamed paired Mac to $newName")
+                        Toast.makeText(this, "Paired device renamed to $newName", Toast.LENGTH_SHORT).show()
+                    },
+                    onUnpairDevice = { device ->
+                        connectionManager.unpairDevice(device.deviceId)
+                        pairedDevice.value = TrustStore.getInstance(this).getPairedDevice()
+                        Toast.makeText(this, "Unpaired ${device.deviceName}", Toast.LENGTH_SHORT).show()
                     },
                     onRequestPairing = {
                         if (connectionManager.isConnected()) {
@@ -440,7 +435,7 @@ class MainActivity : ComponentActivity(), ConnectionEventListener, DiscoveryList
                                 val host = connectionManager.lastConnectedHost ?: ""
                                 val port = if (connectionManager.lastConnectedPort > 0) connectionManager.lastConnectedPort else 52840
                                 if (host.isNotBlank()) {
-                                    connectionManager.connect(host, port)
+                                    if (!connectionManager.connectDevice(paired.deviceId)) connectionManager.connect(host, port, expectsPaired = true)
                                     Toast.makeText(this, "Connecting to ${paired.deviceName}...", Toast.LENGTH_SHORT).show()
                                 } else {
                                     discoveredDevices.clear()
@@ -622,7 +617,7 @@ class MainActivity : ComponentActivity(), ConnectionEventListener, DiscoveryList
             discoveryService.startAdvertising(activePort)
         }
         refreshReceivedFiles()
-        if (connectionManager.isConnected()) {
+        if (connectionManager.hasAuthenticatedPeer()) {
             connectionManager.flushPendingClipboard()
         }
         checkAndSyncClipboard("onResume")
@@ -633,19 +628,37 @@ class MainActivity : ComponentActivity(), ConnectionEventListener, DiscoveryList
             val clipManager = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
             val clip = clipManager.primaryClip ?: return
             if (clip.itemCount == 0) return
-            val text = clip.getItemAt(0)?.text?.toString() ?: return
+            val item = clip.getItemAt(0)
+            val description = clip.description
+            val isImage = description.hasMimeType("image/*") ||
+                    (item.uri != null && (contentResolver.getType(item.uri)?.startsWith("image/") == true))
+
+            if (isImage && item.uri != null) {
+                val mimeType = if (description.hasMimeType("image/*")) description.getMimeType(0) else (contentResolver.getType(item.uri) ?: "image/png")
+                log("[Clipboard Detect:$trigger] Found image clip")
+                // Skips a picture that was already sent, so reopening the app doesn't send it again.
+                connectionManager.sendClipboardImageAsync(item.uri, mimeType) {
+                    lastSyncedSnippet.value = "Image"
+                    if (connectionManager.hasAuthenticatedPeer()) {
+                        Toast.makeText(this, "Copied image synced to Mac", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                return
+            }
+
+            val text = item?.text?.toString() ?: item?.coerceToText(this)?.toString() ?: return
             if (text.isEmpty()) return
 
-            if (connectionManager.clipboardManager.canSend(text)) {
-                log("[Clipboard Detect:$trigger] Found text: \"${text.take(30)}...\" (${text.length} chars)")
-                if (connectionManager.isConnected()) {
+            if (connectionManager.clipboardManager.canSendText(text)) {
+                log("[Clipboard Detect:$trigger] Found text (${text.length} chars)")
+                if (connectionManager.hasAuthenticatedPeer()) {
                     connectionManager.sendClipboard(text, force = true)
-                    lastSyncedSnippet.value = text
+                    lastSyncedSnippet.value = connectionManager.clipboardManager.lastSyncedSnippet
                     Toast.makeText(this, "Copied text synced to Mac", Toast.LENGTH_SHORT).show()
                 } else {
-                    val queued = connectionManager.clipboardManager.queueOutgoing(text)
+                    connectionManager.sendClipboard(text, force = true)
                     connectionManager.triggerAutoReconnect()
-                    log("[Clipboard Queued:$trigger] Queued for Mac: \"${text.take(30)}...\" (queued=$queued)")
+                    log("[Clipboard Queued:$trigger] Queued for Mac (${text.length} chars)")
                 }
             }
         } catch (e: Exception) {
@@ -665,13 +678,10 @@ class MainActivity : ComponentActivity(), ConnectionEventListener, DiscoveryList
     override fun onStateChanged(state: ConnectionState) {
         connectionState.value = state
         pairedDevice.value = TrustStore.getInstance(this).getPairedDevice()
-        if (state is ConnectionState.Authenticated || state is ConnectionState.Connected) {
-            isDiscoveryScanning.value = false
-        } else if (state is ConnectionState.Disconnected || state is ConnectionState.Failed) {
+        if (state is ConnectionState.Disconnected || state is ConnectionState.Failed) {
             val autoDisc = DexoLinkSettings.getInstance(this).autoDeviceDiscovery.value
             if (autoDisc && pairedDevice.value == null) {
                 discoveryService.startBrowsing()
-                isDiscoveryScanning.value = true
             }
         }
     }
@@ -698,7 +708,10 @@ class MainActivity : ComponentActivity(), ConnectionEventListener, DiscoveryList
     }
 
     // DiscoveryListener
-    override fun onDeviceFound(device: DiscoveredDevice) {
+    // These arrive on network threads, but the lists behind the screen belong to the UI thread.
+    override fun onDeviceFound(device: DiscoveredDevice) = runOnUiThread { showDevice(device) }
+
+    private fun showDevice(device: DiscoveredDevice) {
         val existingIndex = discoveredDevices.indexOfFirst {
             (!device.deviceId.isNullOrBlank() && it.deviceId == device.deviceId) ||
             (it.name.isNotBlank() && it.name == device.name) ||
@@ -715,16 +728,16 @@ class MainActivity : ComponentActivity(), ConnectionEventListener, DiscoveryList
         if (matchesPending && !connectionManager.isConnected()) {
             pendingReconnectDeviceId = null
             pendingReconnectDeviceName = null
-            runOnUiThread { connectionManager.connect(device.host, device.port) }
+            connectionManager.connect(device.host, device.port, expectsPaired = true)
         }
     }
 
-    override fun onDeviceLost(name: String) {
+    override fun onDeviceLost(name: String) = runOnUiThread {
         discoveredDevices.removeAll { it.name == name }
         log("Device lost: $name")
     }
 
-    override fun onError(message: String) {
+    override fun onError(message: String) = runOnUiThread {
         log("Discovery error: $message")
     }
 

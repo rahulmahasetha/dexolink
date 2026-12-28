@@ -686,7 +686,7 @@ struct MenuBarView: View {
                                         HStack(spacing: 6) {
                                             if isThisConnected {
                                                 Button(action: {
-                                                    appState.disconnect()
+                                                    appState.disconnect(deviceId: paired.deviceId)
                                                 }) {
                                                     Text("Disconnect")
                                                         .font(.system(size: 11, weight: .semibold))
@@ -902,7 +902,7 @@ struct MenuBarView: View {
                                         .foregroundColor(DexoTheme.blue)
 
                                     VStack(spacing: 2) {
-                                        Text(isConnected ? "Drag files here to send" : "Connect a device to send files")
+                                        Text(isConnected ? "Drag files or folders here to send" : "Drop files now: they send when your phone connects")
                                             .font(.system(size: 13, weight: .semibold))
                                             .foregroundColor(DexoTheme.textPrimary)
 
@@ -1061,7 +1061,7 @@ struct MenuBarView: View {
 
                 Spacer()
 
-                Text("v4.0.3 • By Rahul Mahaseth")
+                Text("\(releaseVersionString) • By Rahul Mahaseth")
                     .font(.system(size: 10, weight: .medium))
                     .foregroundColor(DexoTheme.textMuted)
             }
@@ -1128,7 +1128,9 @@ struct MenuBarView: View {
             return "Turned Off • 0% CPU & Battery"
         }
         if isConnected {
-            return "Connected to \(appState.connectedDeviceName ?? "Device")"
+            let names = appState.connectedPeers.filter { $0.isAuthenticated }.map { $0.deviceName }
+            if names.count > 1 { return "Connected to \(names.joined(separator: ", "))" }
+            return "Connected to \(names.first ?? appState.connectedDeviceName ?? "Device")"
         } else if let paired = TrustStore.shared.getPairedDevice() {
             return "Searching for \(paired.deviceName)..."
         } else {
@@ -1152,6 +1154,16 @@ struct MenuBarView: View {
         }
     }
 
+    private var releaseVersionString: String {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.1.0"
+        let buildDate = Bundle.main.infoDictionary?["DexoLinkBuildDate"] as? String
+        let buildTime = Bundle.main.infoDictionary?["DexoLinkBuildTime"] as? String
+        if let d = buildDate, let t = buildTime {
+            return "v\(version) (\(d) \(t))"
+        }
+        return "v\(version)"
+    }
+
     private var footerStatusText: String {
         guard appState.isEnabled else {
             return "DexoLink is Off"
@@ -1171,13 +1183,11 @@ struct MenuBarView: View {
     private func selectAndSendFile() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
-        panel.canChooseDirectories = false
+        panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
         panel.prompt = "Send"
         if panel.runModal() == .OK {
-            for url in panel.urls {
-                appState.sendFile(url: url)
-            }
+            appState.sendFiles(panel.urls)
         }
     }
 
@@ -1193,21 +1203,18 @@ struct MenuBarView: View {
     }
 
     private func handleFileDrop(providers: [NSItemProvider]) -> Bool {
-        guard isConnected else { return false }
+        let group = DispatchGroup()
+        var urls: [URL] = []
+        let lock = NSLock()
         for provider in providers {
-            provider.loadItem(forTypeIdentifier: "public.file-url", options: nil) { item, error in
-                if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
-                    DispatchQueue.main.async {
-                        self.appState.sendFile(url: url)
-                    }
-                } else if let url = item as? URL {
-                    DispatchQueue.main.async {
-                        self.appState.sendFile(url: url)
-                    }
-                }
+            group.enter()
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                if let url = url, url.isFileURL { lock.lock(); urls.append(url); lock.unlock() }
+                group.leave()
             }
         }
-        return true
+        group.notify(queue: .main) { appState.sendFiles(urls) }
+        return !providers.isEmpty
     }
 
     private func formatBytes(_ bytes: Int64) -> String {
@@ -1240,7 +1247,7 @@ struct DeviceRow: View {
 
     var body: some View {
         let isPaired = TrustStore.shared.isPaired(deviceId: device.id, deviceName: device.name) || device.isPaired
-        let isCurrentConnected = isPaired && (appState.connectionState.isConnected && (appState.connectedDeviceId == device.id || appState.connectedDeviceName == device.name))
+        let isCurrentConnected = isPaired && (appState.connectionManager.isConnected(toDevice: device.id) || appState.connectedPeers.contains(where: { $0.isAuthenticated && $0.deviceName.caseInsensitiveCompare(device.name) == .orderedSame }))
         let anotherDevicePaired = !appState.isMultiplePairedDevicesEnabled && (TrustStore.shared.hasPairedDevice() && !isPaired)
 
         HStack {
@@ -1311,7 +1318,7 @@ struct DeviceRow: View {
                 HStack(spacing: 4) {
                     if appState.isCameraSharingEnabled {
                         Button(action: {
-                            appState.requestRemoteCameraStream()
+                            appState.requestRemoteCameraStream(from: device.id)
                         }) {
                             HStack(spacing: 2) {
                                 Image(systemName: "camera.fill")
@@ -1329,7 +1336,7 @@ struct DeviceRow: View {
 
                     if appState.isScreenSharingEnabled {
                         Button(action: {
-                            appState.requestRemoteScreenStream()
+                            appState.requestRemoteScreenStream(from: device.id)
                         }) {
                             HStack(spacing: 2) {
                                 Image(systemName: "display")
@@ -1346,7 +1353,7 @@ struct DeviceRow: View {
                     }
 
                     Button("Disconnect") {
-                        appState.disconnect()
+                        appState.disconnect(deviceId: device.id)
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 10, weight: .semibold))
@@ -2243,18 +2250,18 @@ struct CompactFeatureControl: View {
     var onSecondaryAction: (() -> Void)? = nil
 
     var body: some View {
-        HStack(spacing: 8) {
-            ZStack {
-                Circle()
-                    .fill(tintColor.opacity(isEnabled ? 0.18 : 0.08))
-                    .frame(width: 26, height: 26)
-                Image(systemName: icon)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(isEnabled ? tintColor : .secondary)
-            }
+        HStack(spacing: 10) {
+            RoundedRectangle(cornerRadius: 7)
+                .fill(isEnabled ? tintColor : DexoTheme.textSecondary.opacity(0.35))
+                .frame(width: 26, height: 26)
+                .overlay(
+                    Image(systemName: icon)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white)
+                )
 
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 4) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
                     Text(title)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(DexoTheme.textPrimary)
@@ -2263,28 +2270,9 @@ struct CompactFeatureControl: View {
                         .layoutPriority(1)
 
                     if let badge = badgeText {
-                        Text(badge)
-                            .font(.system(size: 7, weight: .heavy))
-                            .foregroundColor(tintColor)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 3)
-                            .padding(.vertical, 0.5)
-                            .background(
-                                Capsule().fill(tintColor.opacity(0.12))
-                            )
+                        StatusTag(text: badge, color: DexoTheme.textSecondary)
                     }
-
-                    Text(isEnabled ? "ON" : "OFF")
-                        .font(.system(size: 8, weight: .heavy))
-                        .foregroundColor(isEnabled ? tintColor : DexoTheme.textSecondary)
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(
-                            Capsule().fill((isEnabled ? tintColor : DexoTheme.textSecondary).opacity(0.12))
-                        )
+                    StatusTag(text: isEnabled ? "ON" : "OFF", color: isEnabled ? DexoTheme.green : DexoTheme.textSecondary)
                 }
 
                 if let sub = subtitle {
@@ -2298,61 +2286,73 @@ struct CompactFeatureControl: View {
 
             Spacer(minLength: 4)
 
-            // Secondary Action (e.g. Ping latency)
             if let secTitle = secondaryActionTitle, let onSec = onSecondaryAction, isEnabled {
                 Button(action: onSec) {
-                    HStack(spacing: 2) {
-                        if let secIcon = secondaryActionIcon {
-                            Image(systemName: secIcon)
-                                .font(.system(size: 8))
-                        }
-                        Text(secTitle)
-                            .font(.system(size: 9, weight: .semibold))
-                            .lineLimit(1)
-                    }
+                    Label(secTitle, systemImage: secondaryActionIcon ?? "bolt.fill")
+                        .font(.system(size: 9, weight: .semibold))
+                        .lineLimit(1)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
-                .help("Test Ping Latency")
+                .help("Test ping latency")
             }
 
-            // Primary Action (e.g. Handoff... or History)
             if let actTitle = actionTitle, let onAct = onAction, isEnabled {
                 Button(action: onAct) {
-                    HStack(spacing: 2) {
-                        if let actIcon = actionIcon {
-                            Image(systemName: actIcon)
-                                .font(.system(size: 8))
-                        }
-                        Text(actTitle)
-                            .font(.system(size: 9, weight: .medium))
-                            .lineLimit(1)
-                    }
+                    Label(actTitle, systemImage: actionIcon ?? "ellipsis")
+                        .font(.system(size: 9, weight: .medium))
+                        .lineLimit(1)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
             }
 
-            // Compact 1-click Toggle Switch
-            Toggle("", isOn: Binding(
-                get: { isEnabled },
-                set: { _ in onToggle() }
-            ))
-            .toggleStyle(.switch)
-            .labelsHidden()
-            .scaleEffect(0.68)
+            Toggle("", isOn: Binding(get: { isEnabled }, set: { _ in onToggle() }))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .scaleEffect(0.68)
         }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(
-            RoundedRectangle(cornerRadius: 8)
-                .fill(tintColor.opacity(isEnabled ? 0.05 : 0.02))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(tintColor.opacity(isEnabled ? 0.20 : 0.08), lineWidth: 1)
-        )
+        .padding(.vertical, 6)
+    }
+}
+
+struct StatusTag: View {
+    let text: String
+    let color: Color
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 8, weight: .heavy))
+            .foregroundColor(color)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(Capsule().fill(color.opacity(0.14)))
+    }
+}
+
+/// Small secondary button used under a settings row (e.g. Type Clipboard, OCR).
+struct SettingsChipButton: View {
+    let title: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(DexoTheme.textPrimary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity)
+                .background(DexoTheme.innerBackground)
+                .cornerRadius(6)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(DexoTheme.border, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -2513,6 +2513,25 @@ struct SettingsDetailView: View {
     @ObservedObject var appState: AppState
     @Binding var selectedTab: SettingsTab
     var onClose: () -> Void
+
+    private var releaseVersionString: String {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.1.0"
+        let buildDate = Bundle.main.infoDictionary?["DexoLinkBuildDate"] as? String
+        let buildTime = Bundle.main.infoDictionary?["DexoLinkBuildTime"] as? String
+        if let d = buildDate, let t = buildTime {
+            return "v\(version) (\(d) \(t))"
+        }
+        return "v\(version)"
+    }
+
+    private var aboutBuildDetails: String {
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "5.1.0"
+        let timestamp = Bundle.main.infoDictionary?["DexoLinkBuildTimestamp"] as? String
+        if let ts = timestamp {
+            return "Version \(version) • Built: \(ts)"
+        }
+        return "Version \(version)"
+    }
 
     @AppStorage("autoReconnect") private var autoReconnect = true
     @AppStorage("launchAtLogin") private var launchAtLogin = false
@@ -2738,6 +2757,42 @@ struct SettingsDetailView: View {
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(DexoTheme.border, lineWidth: 1))
             }
 
+            // Device Notifications
+            VStack(alignment: .leading, spacing: 6) {
+                Text("DEVICE NOTIFICATIONS")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(DexoTheme.textSecondary)
+
+                VStack(spacing: 6) {
+                    CompactFeatureControl(
+                        title: "Phone Notifications",
+                        subtitle: "Show your phone's notifications on this Mac as they arrive",
+                        icon: "bell.badge.fill",
+                        tintColor: DexoTheme.red,
+                        isEnabled: appState.isDeviceNotificationsEnabled,
+                        onToggle: { appState.setDeviceNotificationsEnabled(!appState.isDeviceNotificationsEnabled) }
+                    )
+                    if appState.isDeviceNotificationsEnabled && appState.macNotificationsBlocked {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundColor(DexoTheme.orange)
+                            Text("macOS is blocking DexoLink banners, so phone notifications can't appear.")
+                                .font(.system(size: 9))
+                                .foregroundColor(DexoTheme.textSecondary)
+                            Spacer(minLength: 4)
+                            Button("Allow…") { appState.openNotificationSettings() }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                        }
+                        .padding(.horizontal, 8)
+                    }
+                }
+                .padding(6)
+                .background(DexoTheme.cardBackground)
+                .cornerRadius(10)
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(DexoTheme.border, lineWidth: 1))
+                .onAppear { appState.refreshNotificationPermission() }
+            }
+
             // Device Pairing (Radio Options matching Image 2)
             VStack(alignment: .leading, spacing: 6) {
                 Text("DEVICE PAIRING")
@@ -2955,7 +3010,7 @@ struct SettingsDetailView: View {
                         Text("DexoLink")
                             .font(.system(size: 11, weight: .bold))
                             .foregroundColor(DexoTheme.textPrimary)
-                        Text("v4.0.3 • By Rahul Mahaseth")
+                        Text("\(releaseVersionString) • By Rahul Mahaseth")
                             .font(.system(size: 9))
                             .foregroundColor(DexoTheme.textSecondary)
                     }
@@ -3008,7 +3063,7 @@ struct SettingsDetailView: View {
 
                         if isThisConnected {
                             Button("Disconnect") {
-                                appState.disconnect()
+                                appState.disconnect(deviceId: paired.deviceId)
                             }
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(.white)
@@ -3177,6 +3232,52 @@ struct SettingsDetailView: View {
                         appState.setEnhancedClipboardEnabled(!appState.isEnhancedClipboardEnabled)
                     }
                 )
+
+                Divider().background(DexoTheme.borderSubtle)
+
+                CompactFeatureControl(
+                    title: "Auto-Paste at Cursor",
+                    subtitle: "Automatically pastes (⌘V) incoming text into the active window",
+                    icon: "arrow.down.doc.fill",
+                    tintColor: DexoTheme.blue,
+                    isEnabled: appState.isAutoPasteAtCursorEnabled,
+                    onToggle: {
+                        appState.setAutoPasteAtCursorEnabled(!appState.isAutoPasteAtCursorEnabled)
+                    }
+                )
+
+                Divider().background(DexoTheme.borderSubtle)
+
+                CompactFeatureControl(
+                    title: "Type Incoming Clipboard",
+                    subtitle: "Types arriving text as real keystrokes so sites that block paste still accept it",
+                    icon: "keyboard.fill",
+                    tintColor: DexoTheme.purple,
+                    isEnabled: appState.isAutoTypeIncomingEnabled,
+                    onToggle: {
+                        appState.setAutoTypeIncomingEnabled(!appState.isAutoTypeIncomingEnabled)
+                    }
+                )
+
+                HStack(spacing: 6) {
+                    SettingsChipButton(title: "Type Clipboard  ⌃⌥⌘V") { appState.typeClipboardAtCursor() }
+                    SettingsChipButton(title: "Capture Screen Text  ⌃⌥⌘T") { appState.captureScreenText() }
+                    SettingsChipButton(title: "OCR Clipboard Image") { appState.recognizeClipboardImageText() }
+                }
+                .padding(.top, 2)
+
+                Divider().background(DexoTheme.borderSubtle)
+
+                CompactFeatureControl(
+                    title: "Sync Notification",
+                    subtitle: "Show banner notification when clipboard arrives from Android",
+                    icon: "bell.badge.fill",
+                    tintColor: DexoTheme.orange,
+                    isEnabled: appState.isClipboardNotificationEnabled,
+                    onToggle: {
+                        appState.setClipboardNotificationEnabled(!appState.isClipboardNotificationEnabled)
+                    }
+                )
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(10)
@@ -3315,6 +3416,35 @@ struct SettingsDetailView: View {
                     }
                 }
 
+                // Virtual Camera (Google Meet, Zoom, Teams) Integration Card
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(appState.isVirtualCameraInstalled ? DexoTheme.green : DexoTheme.orange)
+                        .frame(width: 8, height: 8)
+                    Text(appState.virtualCameraStatusText)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(DexoTheme.textSecondary)
+                        .lineLimit(2)
+                    Spacer()
+                    if appState.virtualCameraState == .needsApproval {
+                        Button("Open Settings") {
+                            appState.openVirtualCameraSettings()
+                        }
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(DexoTheme.blue)
+                        .buttonStyle(.plain)
+                    } else if !appState.isVirtualCameraInstalled && appState.virtualCameraState != .installing {
+                        Button("Install Camera") {
+                            appState.installVirtualCamera()
+                        }
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(DexoTheme.blue)
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 4)
+                .padding(.top, 2)
+
                 Divider().background(DexoTheme.borderSubtle)
 
                 // Screen Sharing
@@ -3418,7 +3548,7 @@ struct SettingsDetailView: View {
                     Text("DexoLink for macOS")
                         .font(.system(size: 14, weight: .bold))
                         .foregroundColor(DexoTheme.textPrimary)
-                    Text("Version 4.0.3")
+                    Text(aboutBuildDetails)
                         .font(.system(size: 11))
                         .foregroundColor(DexoTheme.textSecondary)
                     Text("Seamless Cross-Platform Connectivity across Android, iOS, Windows & Mac")

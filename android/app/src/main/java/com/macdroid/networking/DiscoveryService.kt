@@ -5,6 +5,8 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import com.macdroid.security.CryptoService
 import com.macdroid.storage.TrustStore
@@ -28,6 +30,8 @@ class DiscoveryService(private val context: Context) {
     companion object {
         private const val TAG = "DiscoveryService"
         private const val SERVICE_TYPE = "_macdroid._tcp."
+        private const val MAX_DEVICES = 64
+        private const val MAX_RESOLVE_ATTEMPTS = 5
         val DEFAULT_SERVICE_NAME = "MacDroid-${Build.MODEL}"
     }
 
@@ -58,12 +62,18 @@ class DiscoveryService(private val context: Context) {
             deviceId = deviceId,
             isTrusted = isTrusted
         )
-        discoveredDevices[deviceName] = device
-        for (l in listeners) {
-            l.onDeviceFound(device)
-        }
+        publish(device)
     }
 
+    private fun publish(device: DiscoveredDevice) {
+        if (device.port !in 1..65535) return
+        if (!discoveredDevices.containsKey(device.name) && discoveredDevices.size >= MAX_DEVICES) return
+        discoveredDevices[device.name] = device
+        for (l in listeners) l.onDeviceFound(device)
+    }
+
+    private var currentAdvertisement = ""
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var registrationListener: NsdManager.RegistrationListener? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -72,13 +82,14 @@ class DiscoveryService(private val context: Context) {
     var advertisedPort: Int = 0
         private set
 
+    @Volatile
     var isBrowsing: Boolean = false
         private set
 
     var isAdvertising: Boolean = false
         private set
 
-    val discoveredDevices = mutableMapOf<String, DiscoveredDevice>()
+    val discoveredDevices: MutableMap<String, DiscoveredDevice> = java.util.concurrent.ConcurrentHashMap()
 
     fun addListener(listener: DiscoveryListener) {
         if (!listeners.contains(listener)) {
@@ -124,6 +135,7 @@ class DiscoveryService(private val context: Context) {
 
     // --- Advertise this device on the network ---
 
+    @Synchronized
     fun startAdvertising(port: Int) {
         if (port <= 0) return
         advertisedPort = port
@@ -132,6 +144,15 @@ class DiscoveryService(private val context: Context) {
         val connPrefs = context.getSharedPreferences("macdroid_connection_prefs", Context.MODE_PRIVATE)
         val currentDeviceName = connPrefs.getString("custom_device_name", null) ?: "${Build.MANUFACTURER} ${Build.MODEL}"
         udpBeaconService.start(cryptoService.deviceId, currentDeviceName, port)
+
+        val advertisement = "$currentDeviceName:$port:${getLocalIpAddress()}"
+        if (registrationListener != null) {
+            if (advertisement == currentAdvertisement) return
+            // Replace the old announcement instead of leaving a stale one behind.
+            try { registrationListener?.let { nsdManager?.unregisterService(it) } } catch (e: Exception) {}
+            registrationListener = null
+        }
+        currentAdvertisement = advertisement
 
         val serviceInfo = NsdServiceInfo().apply {
             serviceName = DEFAULT_SERVICE_NAME
@@ -149,12 +170,15 @@ class DiscoveryService(private val context: Context) {
                 Log.d(TAG, "Service registered: ${info.serviceName} on port $port")
             }
             override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                isAdvertising = false
+                if (registrationListener === this) {
+                    isAdvertising = false
+                    registrationListener = null
+                }
                 Log.e(TAG, "Registration failed: $errorCode")
                 for (l in listeners) l.onError("Failed to advertise service: error $errorCode")
             }
             override fun onServiceUnregistered(arg0: NsdServiceInfo) {
-                isAdvertising = false
+                if (registrationListener == null || registrationListener === this) isAdvertising = false
                 Log.d(TAG, "Service unregistered")
             }
             override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
@@ -165,24 +189,27 @@ class DiscoveryService(private val context: Context) {
         try {
             nsdManager?.registerService(serviceInfo, NsdManager.PROTOCOL_DNS_SD, registrationListener)
         } catch (e: Exception) {
+            registrationListener = null
             Log.e(TAG, "Error registering service: ${e.message}")
         }
     }
 
     // --- Browse for other MacDroid instances (macOS) ---
 
+    @Synchronized
     fun startBrowsing() {
         val connPrefs = context.getSharedPreferences("macdroid_connection_prefs", Context.MODE_PRIVATE)
         val currentDeviceName = connPrefs.getString("custom_device_name", null) ?: "${Build.MANUFACTURER} ${Build.MODEL}"
         val portToUse = if (advertisedPort > 0) advertisedPort else 52840
         udpBeaconService.start(cryptoService.deviceId, currentDeviceName, portToUse)
+        // stopBrowsing() pauses the beacons; without this the phone stayed invisible afterwards.
+        if (udpBeaconService.isPaused) udpBeaconService.resumeBroadcasting(activeBurst = true)
 
-        if (isBrowsing) return
         acquireMulticastLock()
+        if (isBrowsing || discoveryListener != null) return
 
         discoveryListener = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(regType: String) {
-                isBrowsing = true
                 Log.d(TAG, "Discovery started for: $regType")
             }
 
@@ -207,12 +234,12 @@ class DiscoveryService(private val context: Context) {
             }
 
             override fun onDiscoveryStopped(serviceType: String) {
-                isBrowsing = false
+                clearIfCurrent()
                 Log.d(TAG, "Discovery stopped")
             }
 
             override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-                isBrowsing = false
+                clearIfCurrent()
                 Log.e(TAG, "Start discovery failed: $errorCode")
                 for (l in listeners) l.onError("Discovery failed: error $errorCode")
             }
@@ -220,20 +247,35 @@ class DiscoveryService(private val context: Context) {
             override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
                 Log.e(TAG, "Stop discovery failed: $errorCode")
             }
+
+            /** After a quick restart the old listener still reports in; it must not reset the new one. */
+            private fun clearIfCurrent() {
+                if (discoveryListener === this) {
+                    discoveryListener = null
+                    isBrowsing = false
+                }
+            }
         }
 
+        isBrowsing = true
         try {
             nsdManager?.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, discoveryListener)
         } catch (e: Exception) {
+            discoveryListener = null
+            isBrowsing = false
             Log.e(TAG, "Error starting discovery: ${e.message}")
         }
     }
 
-    private fun resolveService(service: NsdServiceInfo) {
+    private fun resolveService(service: NsdServiceInfo, attempt: Int = 1) {
         try {
             nsdManager?.resolveService(service, object : NsdManager.ResolveListener {
                 override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
                     Log.e(TAG, "Resolve failed for ${serviceInfo.serviceName}: $errorCode")
+                    // Android resolves one service at a time, so with several devices around some have to wait.
+                    if (errorCode == NsdManager.FAILURE_ALREADY_ACTIVE && attempt < MAX_RESOLVE_ATTEMPTS && isBrowsing) {
+                        mainHandler.postDelayed({ resolveService(service, attempt + 1) }, 400L * attempt)
+                    }
                 }
 
                 override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
@@ -269,8 +311,7 @@ class DiscoveryService(private val context: Context) {
                         deviceId = rawDeviceId,
                         isTrusted = isTrusted
                     )
-                    discoveredDevices[device.name] = device
-                    for (l in listeners) l.onDeviceFound(device)
+                    publish(device)
                 }
             })
         } catch (e: Exception) {
@@ -306,6 +347,7 @@ class DiscoveryService(private val context: Context) {
         startBrowsing()
     }
 
+    @Synchronized
     fun stopBrowsing() {
         try {
             discoveryListener?.let { nsdManager?.stopServiceDiscovery(it) }
@@ -319,6 +361,7 @@ class DiscoveryService(private val context: Context) {
         udpBeaconService.pauseBroadcasting()
     }
 
+    @Synchronized
     fun stopAdvertising() {
         try {
             registrationListener?.let { nsdManager?.unregisterService(it) }
@@ -345,6 +388,12 @@ class DiscoveryService(private val context: Context) {
             udpBeaconService.resumeBroadcasting(activeBurst = true)
             Log.d(TAG, "Discovery & beacons resumed after disconnect")
         }
+    }
+
+    /** Screen went off with nothing connected: stop waking the radio until it's on again. */
+    fun pauseWhileIdle() {
+        udpBeaconService.pauseBroadcasting()
+        releaseMulticastLock()
     }
 
     fun stopAll() {

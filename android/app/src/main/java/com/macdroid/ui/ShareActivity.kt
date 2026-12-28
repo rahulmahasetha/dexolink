@@ -62,6 +62,8 @@ class ShareActivity : ComponentActivity(), ConnectionEventListener, TransferEven
     private val currentTransferId = mutableStateOf<String?>(null)
     private val transferComplete = mutableStateOf(false)
     private val transferError = mutableStateOf<String?>(null)
+    /** Files from this share that haven't finished yet. */
+    private var filesLeft = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -95,7 +97,7 @@ class ShareActivity : ComponentActivity(), ConnectionEventListener, TransferEven
                     contentAlignment = Alignment.Center
                 ) {
                     Card(
-                        colors = CardDefaults.cardColors(containerColor = Color.White),
+                        colors = CardDefaults.cardColors(containerColor = DexoThemeColors.cardBackground),
                         shape = RoundedCornerShape(24.dp),
                         elevation = CardDefaults.cardElevation(defaultElevation = 12.dp),
                         modifier = Modifier
@@ -140,7 +142,24 @@ class ShareActivity : ComponentActivity(), ConnectionEventListener, TransferEven
         super.onDestroy()
     }
 
+    /** Another app could pass a path into DexoLink's own private files; those must not be sent. */
+    private fun isShareable(uri: Uri): Boolean = when (uri.scheme) {
+        "content" -> true
+        "file" -> try {
+            val path = java.io.File(uri.path ?: "").canonicalPath
+            !path.startsWith(dataDir.canonicalPath + java.io.File.separator)
+        } catch (e: Exception) {
+            false
+        }
+        else -> false
+    }
+
     private fun parseSharedIntent(intent: Intent) {
+        readSharedIntent(intent)
+        sharedUris.removeAll { !isShareable(it) }
+    }
+
+    private fun readSharedIntent(intent: Intent) {
         sharedUris.clear()
         sharedText.value = null
 
@@ -202,7 +221,7 @@ class ShareActivity : ComponentActivity(), ConnectionEventListener, TransferEven
         val text = sharedText.value
         if (!text.isNullOrBlank() && sharedUris.isEmpty()) {
             val peer = pairedDevice.value?.deviceName ?: "Mac"
-            if (connectionManager.isConnected()) {
+            if (connectionManager.hasAuthenticatedPeer()) {
                 connectionManager.sendClipboard(text, force = true)
                 Toast.makeText(this, "Text sent to $peer", Toast.LENGTH_SHORT).show()
             } else {
@@ -216,7 +235,7 @@ class ShareActivity : ComponentActivity(), ConnectionEventListener, TransferEven
             return
         }
 
-        if (!connectionManager.isConnected()) {
+        if (!connectionManager.hasAuthenticatedPeer()) {
             Toast.makeText(this, "Device is disconnected. Reconnecting...", Toast.LENGTH_SHORT).show()
             reconnectToPaired()
             return
@@ -232,6 +251,7 @@ class ShareActivity : ComponentActivity(), ConnectionEventListener, TransferEven
             val firstUri = sharedUris.first()
             activeTransferName.value = streamer.getFileName(firstUri)
             transferProgress.value = 0.05f
+            filesLeft = sharedUris.size
 
             sharedUris.forEach { uri ->
                 connectionManager.sendFile(uri)
@@ -252,10 +272,8 @@ class ShareActivity : ComponentActivity(), ConnectionEventListener, TransferEven
 
     private fun reconnectToPaired() {
         val paired = pairedDevice.value ?: return
-        val host = connectionManager.lastConnectedHost ?: ""
-        val port = if (connectionManager.lastConnectedPort > 0) connectionManager.lastConnectedPort else 52840
-        if (host.isNotBlank()) {
-            connectionManager.connect(host, port)
+        if (!connectionManager.lastConnectedHost.isNullOrBlank()) {
+            connectionManager.connectKnownDevices(userInitiated = true)
             Toast.makeText(this, "Connecting to ${paired.deviceName}...", Toast.LENGTH_SHORT).show()
         } else {
             Toast.makeText(this, "Searching for ${paired.deviceName} on Wi-Fi...", Toast.LENGTH_SHORT).show()
@@ -287,9 +305,13 @@ class ShareActivity : ComponentActivity(), ConnectionEventListener, TransferEven
     override fun onTransferCompleted(item: TransferItem) {
         if (!item.isOutgoing) return
         runOnUiThread {
-            transferComplete.value = true
-            isTransferring.value = false
+            filesLeft--
             transferProgress.value = 1.0f
+            // Closing earlier would take away our permission to read the files still being sent.
+            if (filesLeft > 0) return@runOnUiThread
+            isTransferring.value = false
+            if (transferError.value != null) return@runOnUiThread
+            transferComplete.value = true
             Toast.makeText(this, "Sent ${item.name} to ${pairedDevice.value?.deviceName ?: "Mac"}", Toast.LENGTH_SHORT).show()
             window.decorView.postDelayed({ finish() }, 1400)
         }
@@ -298,8 +320,9 @@ class ShareActivity : ComponentActivity(), ConnectionEventListener, TransferEven
     override fun onTransferFailed(item: TransferItem, error: String) {
         if (!item.isOutgoing) return
         runOnUiThread {
-            isTransferring.value = false
+            filesLeft--
             transferError.value = error
+            if (filesLeft <= 0) isTransferring.value = false
         }
     }
 }
@@ -344,12 +367,12 @@ fun ShareDialogContent(
                     "DexoLink Share",
                     fontWeight = FontWeight.Bold,
                     fontSize = 17.sp,
-                    color = Color(0xFF0F172A)
+                    color = DexoThemeColors.textPrimary
                 )
                 Text(
                     "Direct local transfer • Encrypted",
                     fontSize = 11.sp,
-                    color = Color(0xFF64748B)
+                    color = DexoThemeColors.textSecondary
                 )
             }
             IconButton(
@@ -422,8 +445,8 @@ fun ShareDialogContent(
 
         // 3. Paired Device Destination Card
         Card(
-            colors = CardDefaults.cardColors(containerColor = Color(0xFFF8FAFC)),
-            border = BorderStroke(1.dp, if (isConnected) Color(0xFFBAE6FD) else Color(0xFFE2E8F0)),
+            colors = CardDefaults.cardColors(containerColor = DexoThemeColors.innerContainer),
+            border = BorderStroke(1.dp, if (isConnected) Color(0xFFBAE6FD) else DexoThemeColors.border),
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -438,7 +461,7 @@ fun ShareDialogContent(
                         pairedDevice.deviceName,
                         fontWeight = FontWeight.Bold,
                         fontSize = 14.sp,
-                        color = Color(0xFF0F172A),
+                        color = DexoThemeColors.textPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -490,7 +513,8 @@ fun ShareDialogContent(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(14.dp))
-                    .background(Color(0xFFF1F5F9))
+                    .background(DexoThemeColors.innerContainer)
+                    .border(1.dp, DexoThemeColors.border, RoundedCornerShape(14.dp))
                     .padding(12.dp)
             ) {
                 Column {
@@ -503,14 +527,14 @@ fun ShareDialogContent(
                             "${sharedUris.size} item${if (sharedUris.size > 1) "s" else ""} to send",
                             fontWeight = FontWeight.Bold,
                             fontSize = 12.sp,
-                            color = Color(0xFF1E293B)
+                            color = DexoThemeColors.textPrimary
                         )
                         if (totalSize > 0) {
                             Text(
                                 formatFileSize(totalSize),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = Color(0xFF64748B)
+                                color = DexoThemeColors.textSecondary
                             )
                         }
                     }
@@ -530,14 +554,14 @@ fun ShareDialogContent(
                                 DexoIcon(
                                     imageVector = DexoIcons.CategoryDoc,
                                     contentDescription = null,
-                                    tint = Color(0xFF64748B),
+                                    tint = DexoThemeColors.textSecondary,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
                                     name,
                                     fontSize = 12.sp,
-                                    color = Color(0xFF334155),
+                                    color = DexoThemeColors.textPrimary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
@@ -547,7 +571,7 @@ fun ShareDialogContent(
                                     Text(
                                         formatFileSize(size),
                                         fontSize = 10.sp,
-                                        color = Color(0xFF94A3B8)
+                                        color = DexoThemeColors.textSecondary
                                     )
                                 }
                             }
@@ -570,8 +594,8 @@ fun ShareDialogContent(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(14.dp))
-                    .background(Color(0xFFEFF6FF))
-                    .border(1.dp, Color(0xFFBFDBFE), RoundedCornerShape(14.dp))
+                    .background(DexoThemeColors.innerContainer)
+                    .border(1.dp, DexoThemeColors.border, RoundedCornerShape(14.dp))
                     .padding(12.dp)
             ) {
                 Column {
@@ -585,7 +609,7 @@ fun ShareDialogContent(
                     Text(
                         sharedText,
                         fontSize = 12.sp,
-                        color = Color(0xFF1E293B),
+                        color = DexoThemeColors.textPrimary,
                         maxLines = 4,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -595,7 +619,7 @@ fun ShareDialogContent(
             Text(
                 "No supported content found in share intent.",
                 fontSize = 12.sp,
-                color = Color(0xFF64748B)
+                color = DexoThemeColors.textSecondary
             )
         }
 
@@ -607,8 +631,8 @@ fun ShareDialogContent(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(14.dp))
-                .background(Color(0xFFF8FAFC))
-                .border(1.dp, Color(0xFFE2E8F0), RoundedCornerShape(14.dp))
+                .background(DexoThemeColors.innerContainer)
+                .border(1.dp, DexoThemeColors.border, RoundedCornerShape(14.dp))
                 .padding(12.dp)
         ) {
             Row(
@@ -626,7 +650,7 @@ fun ShareDialogContent(
                     "All Android Sharing Options",
                     fontWeight = FontWeight.Bold,
                     fontSize = 12.sp,
-                    color = Color(0xFF1E293B)
+                    color = DexoThemeColors.textPrimary
                 )
             }
 
@@ -674,8 +698,8 @@ fun ShareDialogContent(
                     shareToSystemChooser(context, sharedUris, sharedText, null)
                 },
                 shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, Color(0xFFCBD5E1)),
-                colors = ButtonDefaults.outlinedButtonColors(containerColor = Color.White),
+                border = BorderStroke(1.dp, DexoThemeColors.border),
+                colors = ButtonDefaults.outlinedButtonColors(containerColor = DexoThemeColors.innerContainer),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -683,7 +707,7 @@ fun ShareDialogContent(
                     DexoIcon(
                         imageVector = DexoIcons.Send,
                         contentDescription = null,
-                        tint = Color(0xFF334155),
+                        tint = DexoThemeColors.textSecondary,
                         modifier = Modifier.size(14.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
@@ -691,7 +715,7 @@ fun ShareDialogContent(
                         "More Android Share Options (Drive, Bluetooth, Copy...)",
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = Color(0xFF334155)
+                        color = DexoThemeColors.textPrimary
                     )
                 }
             }
@@ -714,7 +738,7 @@ fun ShareDialogContent(
                         "Sending: $transferName",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = Color(0xFF0F172A),
+                        color = DexoThemeColors.textPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
@@ -737,7 +761,7 @@ fun ShareDialogContent(
                         .height(8.dp)
                         .clip(RoundedCornerShape(4.dp)),
                     color = Color(0xFF0066FF),
-                    trackColor = Color(0xFFE2E8F0)
+                    trackColor = DexoThemeColors.border
                 )
 
                 Spacer(modifier = Modifier.height(4.dp))
@@ -749,7 +773,7 @@ fun ShareDialogContent(
                     Text(
                         if (speed > 1000) "${formatSpeed(speed)}" else "Streaming...",
                         fontSize = 11.sp,
-                        color = Color(0xFF64748B)
+                        color = DexoThemeColors.textSecondary
                     )
                     TextButton(
                         onClick = onCancelTransfer,
@@ -805,9 +829,10 @@ fun ShareDialogContent(
             OutlinedButton(
                 onClick = onDismiss,
                 shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, DexoThemeColors.border),
                 modifier = Modifier.weight(1f)
             ) {
-                Text("Cancel", color = Color(0xFF64748B), fontWeight = FontWeight.SemiBold)
+                Text("Cancel", color = DexoThemeColors.textSecondary, fontWeight = FontWeight.SemiBold)
             }
 
             if (isConnected) {

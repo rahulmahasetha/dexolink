@@ -9,13 +9,15 @@ data class TrustedDevice(
     val deviceId: String,
     val deviceName: String,
     val publicKeyBase64: String,
-    val pairedAt: Long = System.currentTimeMillis()
+    val pairedAt: Long = System.currentTimeMillis(),
+    val certFingerprint: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("deviceId", deviceId)
         put("deviceName", deviceName)
         put("publicKeyBase64", publicKeyBase64)
         put("pairedAt", pairedAt)
+        if (certFingerprint.isNotEmpty()) put("certFingerprint", certFingerprint)
     }
 
     companion object {
@@ -23,7 +25,8 @@ data class TrustedDevice(
             deviceId = json.getString("deviceId"),
             deviceName = json.optString("deviceName", "MacBook"),
             publicKeyBase64 = json.optString("publicKeyBase64", ""),
-            pairedAt = json.optLong("pairedAt", System.currentTimeMillis())
+            pairedAt = json.optLong("pairedAt", System.currentTimeMillis()),
+            certFingerprint = json.optString("certFingerprint", "")
         )
     }
 }
@@ -47,6 +50,18 @@ class TrustStore(private val context: Context) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    private var decryptedCache = emptyMap<String, String>()
+
+    /** Keystore decryption is slow and this list is read on every message, so remember the last results. */
+    private fun decryptCached(raw: String): String {
+        decryptedCache[raw]?.let { return it }
+        val value = KeystoreHelper.decrypt(raw) ?: return raw
+        // Only keep a good result; right after a restart the keystore can fail once.
+        if (!value.startsWith("{") && !value.startsWith("[")) return value
+        decryptedCache = (if (decryptedCache.size >= 4) emptyMap() else decryptedCache) + (raw to value)
+        return value
+    }
+
     @Synchronized
     fun getPairedDevice(): TrustedDevice? {
         val settings = DexoLinkSettings.getInstance(context)
@@ -55,7 +70,7 @@ class TrustStore(private val context: Context) {
             if (devices.isNotEmpty()) return devices.first()
         }
         val raw = prefs.getString(KEY_PAIRED_DEVICE, null) ?: return null
-        val decrypted = KeystoreHelper.decrypt(raw) ?: raw
+        val decrypted = decryptCached(raw)
         return try {
             TrustedDevice.fromJson(JSONObject(decrypted))
         } catch (e: Exception) {
@@ -72,6 +87,10 @@ class TrustStore(private val context: Context) {
         return getTrustedDevices().isNotEmpty()
     }
 
+    /**
+     * For showing and finding devices only. Names and ids are public, so this must never decide
+     * whether a connection is trusted; ConnectionManager checks the certificate for that.
+     */
     @Synchronized
     fun isPairedWith(deviceId: String, deviceName: String? = null): Boolean {
         if (deviceId.isBlank() && deviceName.isNullOrBlank()) return false
@@ -113,7 +132,7 @@ class TrustStore(private val context: Context) {
         val settings = DexoLinkSettings.getInstance(context)
         if (!settings.multiPairedDevices.value) {
             val raw = prefs.getString(KEY_PAIRED_DEVICE, null) ?: return emptyList()
-            val decrypted = KeystoreHelper.decrypt(raw) ?: raw
+            val decrypted = decryptCached(raw)
             val single = try {
                 TrustedDevice.fromJson(JSONObject(decrypted))
             } catch (e: Exception) {
@@ -126,7 +145,7 @@ class TrustStore(private val context: Context) {
         if (raw.isNullOrBlank()) {
             // Fallback to single paired device if multi list not initialized yet
             val rawSingle = prefs.getString(KEY_PAIRED_DEVICE, null) ?: return emptyList()
-            val decryptedSingle = KeystoreHelper.decrypt(rawSingle) ?: rawSingle
+            val decryptedSingle = decryptCached(rawSingle)
             val single = try {
                 TrustedDevice.fromJson(JSONObject(decryptedSingle))
             } catch (e: Exception) {
@@ -135,7 +154,7 @@ class TrustStore(private val context: Context) {
             return single?.let { listOf(it) } ?: emptyList()
         }
 
-        val decrypted = KeystoreHelper.decrypt(raw) ?: raw
+        val decrypted = decryptCached(raw)
         return try {
             val jsonArray = org.json.JSONArray(decrypted)
             val list = mutableListOf<TrustedDevice>()
@@ -174,6 +193,21 @@ class TrustStore(private val context: Context) {
             .apply()
     }
 
+    /** Changes only the display name; the order of the paired devices stays the same. */
+    @Synchronized
+    fun renameDevice(deviceId: String, newName: String) {
+        val devices = getTrustedDevices()
+        if (devices.none { it.deviceId == deviceId }) return
+        val renamed = devices.map { if (it.deviceId == deviceId) it.copy(deviceName = newName) else it }
+        val editor = prefs.edit().putString(KEY_PAIRED_DEVICE, KeystoreHelper.encrypt(renamed.first().toJson().toString()))
+        if (DexoLinkSettings.getInstance(context).multiPairedDevices.value) {
+            val array = org.json.JSONArray()
+            renamed.forEach { array.put(it.toJson()) }
+            editor.putString(KEY_MULTI_DEVICES, KeystoreHelper.encrypt(array.toString()))
+        }
+        editor.apply()
+    }
+
     @Synchronized
     fun removeTrustedDevice(deviceId: String) {
         val current = getTrustedDevices().filter { it.deviceId != deviceId }
@@ -191,6 +225,39 @@ class TrustStore(private val context: Context) {
                 .putString(KEY_PAIRED_DEVICE, singleEncrypted)
         }
         editor.apply()
+    }
+
+    @Synchronized
+    fun updateFingerprint(deviceId: String, fingerprint: String) {
+        if (deviceId.isBlank() || fingerprint.isBlank()) return
+        val device = getTrustedDevices().find { it.deviceId == deviceId } ?: return
+        if (device.certFingerprint == fingerprint) return
+        val updated = device.copy(certFingerprint = fingerprint)
+        if (DexoLinkSettings.getInstance(context).multiPairedDevices.value) {
+            addTrustedDevice(updated)
+        } else {
+            setPairedDevice(updated)
+        }
+    }
+
+    @Synchronized
+    fun findByFingerprint(fingerprint: String): TrustedDevice? {
+        if (fingerprint.isBlank()) return null
+        return getTrustedDevices().firstOrNull { it.certFingerprint.equals(fingerprint, ignoreCase = true) }
+    }
+
+    /** Same device (same certificate) that now reports a different id: keep the pairing, update the id. */
+    @Synchronized
+    fun changeDeviceId(oldId: String, newId: String) {
+        if (oldId == newId || newId.isBlank()) return
+        val device = getTrustedDevices().find { it.deviceId == oldId } ?: return
+        val updated = device.copy(deviceId = newId)
+        if (DexoLinkSettings.getInstance(context).multiPairedDevices.value) {
+            addTrustedDevice(updated)
+            removeTrustedDevice(oldId)
+        } else {
+            setPairedDevice(updated)
+        }
     }
 
     @Synchronized

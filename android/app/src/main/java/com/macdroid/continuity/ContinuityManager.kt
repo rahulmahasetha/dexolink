@@ -168,10 +168,10 @@ class ContinuityManager private constructor(private val context: Context) {
     }
 
     private fun postContinuityNotification(activity: ContinuityActivity) {
-        val continueIntent = Intent(context, ContinuityActionReceiver::class.java).apply {
-            action = ContinuityActionReceiver.ACTION_CONTINUE
+        val continueIntent = Intent(context, ContinueActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        val continuePending = PendingIntent.getBroadcast(
+        val continuePending = PendingIntent.getActivity(
             context,
             1,
             continueIntent,

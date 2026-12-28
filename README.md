@@ -1,6 +1,6 @@
 # DexoLink
 
-[![Version](https://img.shields.io/badge/Release-v4.0.3-blue.svg)](https://github.com/rahulmahasetha/dexolink/releases)
+[![Version](https://img.shields.io/badge/Release-v5.1.0-blue.svg)](https://github.com/rahulmahasetha/dexolink/releases)
 [![CI/CD Pipeline](https://github.com/rahulmahasetha/dexolink/actions/workflows/ci.yml/badge.svg)](https://github.com/rahulmahasetha/dexolink/actions/workflows/ci.yml)
 [![Platform - macOS](https://img.shields.io/badge/Platform-macOS%2013%2B-black?logo=apple)](https://github.com/rahulmahasetha/dexolink)
 [![Platform - iOS](https://img.shields.io/badge/Platform-iOS%2016%2B-lightgrey?logo=apple)](https://github.com/rahulmahasetha/dexolink)
@@ -12,16 +12,16 @@
 
 ---
 
-## Public App Downloads (v4.0.3)
+## Public App Downloads (v5.1.0)
 
 > **Note:** Even though the project source code repository is kept private on GitHub, the compiled application packages are **publicly distributed** for anyone to install and run without building from source or logging in.
 
 | Platform | Download Asset | Supported OS | Description |
 |:---|:---|:---|:---|
 | **macOS** | [**DexoLink.dmg**](https://github.com/rahulmahasetha/dexolink/releases/latest/download/DexoLink.dmg) | macOS 13.0+ (Ventura, Sonoma, Sequoia) | Drag & drop menu bar application (`DexoLink.app`) |
-| **macOS (v4.0.3)** | [**DexoLink-v4.0.3.dmg**](https://github.com/rahulmahasetha/dexolink/releases/download/v4.0.3/DexoLink-v4.0.3.dmg) | macOS 13.0+ | Exact versioned DMG disk image |
+| **macOS (v5.1.0)** | [**DexoLink-v5.1.0.dmg**](https://github.com/rahulmahasetha/dexolink/releases/download/v5.1.0/DexoLink-v5.1.0.dmg) | macOS 13.0+ | Exact versioned DMG disk image |
 | **Android** | [**DexoLink-Android.apk**](https://github.com/rahulmahasetha/dexolink/releases/latest/download/DexoLink-Android.apk) | Android 8.0+ (Oreo through Android 15) | Standalone APK package |
-| **Android (v4.0.3)** | [**DexoLink-v4.0.3.apk**](https://github.com/rahulmahasetha/dexolink/releases/download/v4.0.3/DexoLink-v4.0.3.apk) | Android 8.0+ | Exact versioned APK package |
+| **Android (v5.1.0)** | [**DexoLink-v5.1.0.apk**](https://github.com/rahulmahasetha/dexolink/releases/download/v5.1.0/DexoLink-v5.1.0.apk) | Android 8.0+ | Exact versioned APK package |
 | **Windows (.exe)** | [**DexoLink.exe**](https://github.com/rahulmahasetha/dexolink/releases/latest/download/DexoLink.exe) | Windows 10 / 11 (64-bit) | Standalone native Windows executable app |
 | **Windows (v4.0.2 .exe)** | [**DexoLink-v4.0.2.exe**](https://github.com/rahulmahasetha/dexolink/releases/download/v4.0.2/DexoLink-v4.0.2.exe) | Windows 10 / 11 | Exact versioned standalone executable app |
 | **Windows (Source / GUI)** | [**`windows/run_windows_gui.bat`**](windows/README.md) | Windows 10 / 11 | Desktop GUI app (`dexolink_gui.py`) & launcher |
@@ -137,10 +137,56 @@ sequenceDiagram
 - **Native System Share Menu Integration**  
   Share files, photos, videos, and links directly from Finder or any Android app into DexoLink with 1-tap transfer.
 
+- **Encrypted & Pinned (v5.0)**  
+  Every connection is mutual TLS with per-device certificates pinned at pairing time; a device whose certificate changes is refused until you pair again. Plaintext connections are not accepted.
+
+- **Fast File Transfer (v5.0)**  
+  1 MB binary chunks (no base64), TLS hardware crypto, TCP backpressure and streaming SHA-256 reach 35–50+ MB/s on Wi-Fi 5/6, so a 10 GB file lands in under five minutes.
+
+- **Multi-Device Session Pool (v5.0)**  
+  With *Multiple Paired Devices* on, each app keeps a live session per paired device: clipboard changes fan out to everyone, files go to the device you pick.
+
+- **Remote Desktop (v5.0)**  
+  Open *Remote Desktop* on the phone to view and control the Mac: ScreenCaptureKit + VideoToolbox H.264 on the Mac, MediaCodec on Android, touch and two-finger scroll, long-press right click, keyboard with ⇧⌃⌥⌘ modifiers and direct text injection through CGEvent.
+
+- **Virtual Camera (v5.0)**  
+  The phone camera appears as "DexoLink Camera" in Zoom, Meet, Teams and FaceTime through a CoreMediaIO camera extension (macOS 13+). The legacy DAL plug-in is still bundled for older systems.
+
+- **Background Clipboard on Android 10+ (v5.0)**  
+  The accessibility service notices copy actions in other apps and reads the clipboard through a short-lived focused overlay, so text copied anywhere reaches the Mac without opening DexoLink.
+
+- **Enhanced Clipboard: type-through and OCR (v5.0)**  
+  On sites that block paste, press ⌃⌥⌘V to type the clipboard as real keystrokes, or turn on *Type incoming clipboard*. ⌃⌥⌘T captures a screen region and extracts its text with Vision OCR; on Android, share any image to "Extract Text (DexoLink)".
+
 - **Local-Only & Private**  
   All traffic stays strictly within your local Wi-Fi subnet. No cloud accounts, telemetries, or external internet connections required.
 
 ---
+
+## Android editions
+
+Google Play Protect blocks any app installed from a browser, messaging app or file manager when it declares an accessibility service, a notification listener, or SMS permissions ("App blocked to protect your device"). DexoLink therefore ships two Android builds:
+
+| Edition | File | Install from | Differences |
+|:---|:---|:---|:---|
+| **Standard** | `DexoLink-v5.1.0.apk` | Anywhere (browser, file manager) | Copies on the phone sync when DexoLink is open, from the notification's *Sync Clipboard* button, the Quick Settings tile, or *Send to Mac* in the text-selection menu. Mac notifications still appear on the phone. |
+| **Full** | `DexoLink-v5.1.0-full.apk` | Google Play or USB | Adds automatic background clipboard sync (accessibility service) and forwarding of phone notifications to the Mac. |
+
+To install the Full edition, plug the phone in with USB debugging on and double-click **Install Full Edition on Android** (in the DMG and in this folder). It downloads Google's `adb` if needed, installs over the Standard edition without losing the pairing, and switches on notification access and the accessibility service.
+
+Build them with `./gradlew assembleStandardRelease` and `./gradlew assembleFullRelease`.
+
+## Browser remote desktop
+
+`web-remote/` is a separate zero-install remote desktop that runs entirely in the browser (WebRTC, one-time 12-digit codes or PIN-protected sessions). Run `cd web-remote && node server.js`; see [web-remote/README.md](web-remote/README.md).
+
+## Building a release
+
+**Android.** Release builds are signed from `android/keystore.properties` (see `keystore.properties.example`) or the `DEXOLINK_KEYSTORE_*` environment variables, with R8 shrinking enabled. Builds without a release keystore fall back to the debug key and will trigger Play Protect warnings; never ship those.
+
+**macOS.** `macos/scripts/package_dmg.sh` builds the app, the camera system extension and the DMG. Set `DEXOLINK_SIGNING_IDENTITY` ("Developer ID Application: …") and `DEXOLINK_TEAM_ID` so the camera extension can be activated by macOS; ad-hoc builds still work for everything except the virtual camera. The app must be run from `/Applications` for the extension to install.
+
+**Other clients.** The Windows and iOS clients in this repository still speak plaintext TCP and will not connect until they adopt the TLS handshake described in `docs/PROTOCOL.md`.
 
 ## Quick Start & Pairing Guide
 

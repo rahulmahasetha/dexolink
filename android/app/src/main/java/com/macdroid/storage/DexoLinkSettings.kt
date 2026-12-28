@@ -31,6 +31,7 @@ class DexoLinkSettings private constructor(context: Context) {
         private const val KEY_AUTO_ACCEPT_PAIRED = "auto_accept_paired"
         private const val KEY_QUICK_FILE_SHARING = "quick_file_sharing"
         private const val KEY_NOTIFICATIONS = "notifications_enabled"
+        private const val KEY_DEVICE_NOTIFICATIONS = "device_notifications_enabled"
         private const val KEY_LARGE_FILES_SYNC = "large_files_sync"
         private const val KEY_MULTI_PAIRED_DEVICES = "multi_paired_devices"
         private const val KEY_CAMERA_SHARING = "camera_sharing"
@@ -67,6 +68,9 @@ class DexoLinkSettings private constructor(context: Context) {
     private val _notificationsEnabled = MutableStateFlow(prefs.getBoolean(KEY_NOTIFICATIONS, true))
     val notificationsEnabled: StateFlow<Boolean> = _notificationsEnabled.asStateFlow()
 
+    private val _deviceNotificationsEnabled = MutableStateFlow(prefs.getBoolean(KEY_DEVICE_NOTIFICATIONS, true))
+    val deviceNotificationsEnabled: StateFlow<Boolean> = _deviceNotificationsEnabled.asStateFlow()
+
     private val _largeFilesSync = MutableStateFlow(prefs.getBoolean(KEY_LARGE_FILES_SYNC, true))
     val largeFilesSync: StateFlow<Boolean> = _largeFilesSync.asStateFlow()
 
@@ -101,6 +105,11 @@ class DexoLinkSettings private constructor(context: Context) {
     fun setNotificationsEnabled(enabled: Boolean) {
         _notificationsEnabled.value = enabled
         prefs.edit().putBoolean(KEY_NOTIFICATIONS, enabled).apply()
+    }
+
+    fun setDeviceNotificationsEnabled(enabled: Boolean) {
+        _deviceNotificationsEnabled.value = enabled
+        prefs.edit().putBoolean(KEY_DEVICE_NOTIFICATIONS, enabled).apply()
     }
 
     fun setLargeFilesSync(enabled: Boolean) {

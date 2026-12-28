@@ -27,10 +27,10 @@ class ProcessTextActivity : Activity() {
                 val peer = connectionManager.currentPeerName ?: connectionManager.trustStore.getPairedDevice()?.deviceName ?: "Mac"
                 val preview = if (selectedText.length > 25) selectedText.take(25) + "..." else selectedText
 
-                if (connectionManager.isConnected()) {
+                if (connectionManager.hasAuthenticatedPeer()) {
                     connectionManager.sendClipboard(selectedText, force = true)
                     Toast.makeText(this, "Sent to $peer: \"$preview\"", Toast.LENGTH_SHORT).show()
-                    Log.d(TAG, "Sent selected text to $peer ($selectedText)")
+                    Log.d(TAG, "Sent selected text to $peer (${selectedText.length} chars)")
                 } else {
                     val queued = connectionManager.clipboardManager.queueOutgoing(selectedText)
                     connectionManager.triggerAutoReconnect()

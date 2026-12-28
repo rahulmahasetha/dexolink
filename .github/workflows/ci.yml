@@ -15,10 +15,10 @@ on:
         type: boolean
         default: true
       tag_name:
-        description: 'Release Tag Name (e.g. v4.0.3)'
+        description: 'Release Tag Name (e.g. v5.1.0)'
         required: false
         type: string
-        default: 'v4.0.3'
+        default: 'v5.1.0'
 
 permissions:
   contents: write
@@ -52,7 +52,7 @@ jobs:
         run: |
           mkdir -p macos_artifacts
           cp macos/dist/DexoLink.dmg macos_artifacts/DexoLink.dmg
-          cp macos/dist/DexoLink.dmg macos_artifacts/DexoLink-v4.0.3.dmg
+          cp macos/dist/DexoLink.dmg macos_artifacts/DexoLink-v5.1.0.dmg
           ls -lh macos_artifacts/
 
       - name: Upload macOS Artifacts
@@ -88,14 +88,14 @@ jobs:
       - name: Build Android APK
         run: |
           cd android
-          ./gradlew assembleRelease assembleDebug
+          ./gradlew assembleStandardRelease assembleFullRelease assembleStandardDebug
 
       - name: Stage Android Release Artifacts
         run: |
           mkdir -p android_artifacts
-          cp android/app/build/outputs/apk/release/app-release.apk android_artifacts/DexoLink-v4.0.3.apk 2>/dev/null || cp android/app/build/outputs/apk/debug/app-debug.apk android_artifacts/DexoLink-v4.0.3.apk
-          cp android/app/build/outputs/apk/release/app-release.apk android_artifacts/DexoLink-Android.apk 2>/dev/null || cp android/app/build/outputs/apk/debug/app-debug.apk android_artifacts/DexoLink-Android.apk
-          cp android/app/build/outputs/apk/debug/app-debug.apk android_artifacts/app-debug.apk 2>/dev/null || true
+          cp android/app/build/outputs/apk/standard/release/app-standard-release.apk android_artifacts/DexoLink-v5.1.0.apk
+          cp android/app/build/outputs/apk/standard/release/app-standard-release.apk android_artifacts/DexoLink-Android.apk
+          cp android/app/build/outputs/apk/full/release/app-full-release.apk android_artifacts/DexoLink-v5.1.0-full.apk
           ls -lh android_artifacts/
 
       - name: Upload Android APK Artifact
@@ -144,13 +144,13 @@ jobs:
           if [ ! -f release_assets/DexoLink.dmg ] && [ -f DexoLink.dmg ]; then
             echo "Staging verified repository DexoLink.dmg"
             cp DexoLink.dmg release_assets/DexoLink.dmg
-            cp DexoLink-v4.0.3.dmg release_assets/DexoLink-v4.0.3.dmg 2>/dev/null || true
+            cp DexoLink-v5.1.0.dmg release_assets/DexoLink-v5.1.0.dmg 2>/dev/null || true
           fi
 
           if [ ! -f release_assets/DexoLink-Android.apk ] && [ -f DexoLink-Android.apk ]; then
             echo "Staging verified repository DexoLink-Android.apk"
             cp DexoLink-Android.apk release_assets/DexoLink-Android.apk
-            cp DexoLink-v4.0.3.apk release_assets/DexoLink-v4.0.3.apk 2>/dev/null || true
+            cp DexoLink-v5.1.0.apk release_assets/DexoLink-v5.1.0.apk 2>/dev/null || true
           fi
 
           echo "=== Final Release Assets (Release APK & DMG Only) ==="
@@ -166,8 +166,8 @@ jobs:
             echo "TAG=${{ github.event.inputs.tag_name }}" >> $GITHUB_OUTPUT
             echo "TITLE=DexoLink ${{ github.event.inputs.tag_name }}" >> $GITHUB_OUTPUT
           else
-            echo "TAG=v4.0.3" >> $GITHUB_OUTPUT
-            echo "TITLE=DexoLink v4.0.3" >> $GITHUB_OUTPUT
+            echo "TAG=v5.1.0" >> $GITHUB_OUTPUT
+            echo "TITLE=DexoLink v5.1.0" >> $GITHUB_OUTPUT
           fi
 
       - name: Generate Categorized Changelog & Release Notes

@@ -1,15 +1,39 @@
-# MacDroid Protocol (v1)
+# DexoLink Protocol (v3)
 
 ## Overview
-MacDroid uses a custom application-level protocol over a TLS 1.3 encrypted TCP connection. The protocol handles device authentication, file metadata exchange, and chunked file transfer with integrity checks.
+DexoLink runs a length-framed message protocol over a mutually authenticated TLS session (TLS 1.2 minimum, TLS 1.3 where both sides support it). Each device generates a self-signed ECDSA P-256 certificate on first launch (Android: AndroidKeyStore, macOS: Keychain). Certificates are not checked against any CA; instead the SHA-256 fingerprint of a peer's certificate is pinned when the devices pair, and later sessions from the same device id must present the same fingerprint or they are refused with `ERROR 4010`.
+
+Plaintext TCP connections are not accepted by either app.
 
 ## Framing
-All messages use a length-prefixed framing format over the TCP stream.
-
 `[4 bytes: Length] [Message Payload]`
 
-- **Length**: A 32-bit big-endian unsigned integer representing the length of the Message Payload in bytes.
-- **Message Payload**: The data corresponding to a message. Usually JSON-encoded, except for `FILE_CHUNK` which has a hybrid structure (JSON metadata + raw binary chunk).
+- **Length**: 32-bit big-endian payload length (maximum 16 MB).
+- **Payload**: either a JSON object (first byte `{`) or a binary frame (first byte `0x00`).
+
+### Binary frames
+Binary frames avoid base64 for bulk data. Byte 1 is the frame type.
+
+File chunk (type `1`):
+```
+0x00 0x01 [2 bytes fileId length][fileId utf8][8 bytes offset][raw bytes]
+```
+Stream frame (type `2`):
+```
+0x00 0x02 [2 bytes streamId length][streamId utf8][8 bytes sequence][1 byte codec: 1=jpeg 2=h264][1 byte flags: bit0=keyframe][4 bytes width][4 bytes height][raw bytes]
+```
+Peers advertise `"bin"` in their HELLO `caps` to receive binary frames; otherwise the legacy JSON `FILE_CHUNK` / `STREAM_FRAME` with base64 `data` is sent.
+
+### Capabilities
+`HELLO` and `HELLO_ACK` may include `caps` (array of strings) and `platform`. Known caps: `bin` (binary frames), `h264` (MediaCodec/VideoToolbox H.264 stream frames), `tls`, `multi` (session pool, several paired devices at once).
+
+### Multiple devices
+Each app keeps one session per paired device. Clipboard pushes are relayed to every other authenticated device; file transfers, streams and input events are routed by device id or stream id.
+
+### Remote input
+`DESKTOP_INPUT_EVENT` fields: `eventType` (`mouse_move`, `mouse_down`, `mouse_up`, `click`, `double_click`, `scroll`, `key_press`, `key_down`, `key_up`, `text`), normalized `x`/`y`, `button` (0 left, 1 right, 2 middle), `modifiers` bitmask (1 shift, 2 control, 4 option/alt, 8 command), `dx`/`dy` scroll deltas in pixels, `key` (key name such as `return`, `tab`, `f5`, `a`) and `text` for unicode injection.
+
+`DEVICE_NOTIFICATION_DISMISS { id }` removes a notification previously forwarded with `DEVICE_NOTIFICATION`.
 
 ## Message Structure
 
@@ -112,7 +136,7 @@ JSON String:
   "offset": 0
 }
 ```
-Binary chunk follows immediately after the JSON string. Max chunk size is 64KB.
+Legacy form. Peers that advertise `bin` receive the binary file-chunk frame described above (1 MB chunks). The receiver reports `PROGRESS` every 4 MB; the sender relies on TCP backpressure (a blocking write per chunk) rather than an application window.
 
 #### 9. FILE_COMPLETE
 Indicates all chunks for the file have been sent. Contains SHA-256 hash for integrity verification.

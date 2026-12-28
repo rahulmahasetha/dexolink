@@ -16,13 +16,16 @@ class DexoLinkClipboardTileService : TileService() {
     override fun onStartListening() {
         super.onStartListening()
         val tile = qsTile ?: return
-        val isConnected = MacDroidApplication.connectionManager.isConnected()
+        val isConnected = MacDroidApplication.connectionManager.hasAuthenticatedPeer()
         tile.state = if (isConnected) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         tile.label = "Sync to Mac"
-        tile.subtitle = if (isConnected) {
-            MacDroidApplication.connectionManager.currentPeerName ?: "Connected"
-        } else {
-            "Disconnected"
+        // Tiles have a second line only since Android 10; setting it on 8 or 9 crashes.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            tile.subtitle = if (isConnected) {
+                MacDroidApplication.connectionManager.currentPeerName ?: "Connected"
+            } else {
+                "Disconnected"
+            }
         }
         tile.updateTile()
     }
